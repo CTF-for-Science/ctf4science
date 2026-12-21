@@ -7,7 +7,11 @@ file or automatic discovery of configs in a model's
 
 import argparse
 import datetime
+import math
+import os
+import shutil
 import sys
+import time
 import traceback
 from collections.abc import Callable
 from pathlib import Path
@@ -16,6 +20,7 @@ from typing import Any
 import ray
 import yaml
 from ray import tune
+from ray.tune import Stopper
 from ray.tune.schedulers import ASHAScheduler
 
 from ctf4science.data_module import get_config, is_lower_is_better
@@ -23,6 +28,45 @@ from ctf4science.eval_module import SCORE_MIN
 from ctf4science.performance_module import PerformanceMonitor
 
 top_dir = Path(__file__).parent.parent
+
+# Seconds kept free at the end of a Slurm job for saving results (used with ``drain``)
+SAVE_RESERVE_S = 300
+# A new trial only starts if this many times the longest trial so far still fits in the budget (used with ``drain``)
+DRAIN_SAFETY = 1.2
+
+
+def _slurm_allocation() -> dict[str, int] | None:
+    r"""Return the CPUs, GPUs and memory (bytes, 0 if unknown) of the current Slurm job, or None outside of one.
+
+    `ray.init` otherwise claims every CPU of the node, which other users share.
+    """
+    if "SLURM_JOB_ID" not in os.environ:
+        return None
+    cpus = os.environ.get("SLURM_CPUS_PER_TASK") or os.environ.get("SLURM_CPUS_ON_NODE") or "1"
+    visible = [d for d in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if d.strip()]
+    gpus = os.environ.get("SLURM_GPUS_ON_NODE")
+    memory_mb = int(os.environ.get("SLURM_MEM_PER_NODE") or 0)
+    if not memory_mb:
+        memory_mb = int(os.environ.get("SLURM_MEM_PER_CPU") or 0) * int(cpus)
+    return {
+        "cpus": int(cpus),
+        "gpus": int(gpus) if gpus is not None and gpus.isdigit() else len(visible),
+        "memory": memory_mb * 1024**2,
+    }
+
+
+class _DrainStopper(Stopper):
+    r"""Ends the experiment once a trial reports that it was not started for lack of time (see ``drain``)."""
+
+    def __init__(self) -> None:
+        self._drained = False
+
+    def __call__(self, trial_id: str, result: dict[str, Any]) -> bool:
+        self._drained = self._drained or bool(result.get("trial_skipped"))
+        return False
+
+    def stop_all(self) -> bool:
+        return self._drained
 
 
 def _build_parser(description: str) -> argparse.ArgumentParser:
@@ -69,9 +113,32 @@ def _build_parser(description: str) -> argparse.ArgumentParser:
     )
     tuning_group.add_argument(
         "--gpus-per-trial",
-        type=int,
+        type=float,
         default=0,
-        help="Number of GPUs to use per trial (default: 0, meaning use all available GPUs)",
+        help=(
+            "Number of GPUs to use per trial (default: 0, meaning use all available GPUs); "
+            "a fraction such as 0.5 runs several trials on one GPU"
+        ),
+    )
+    tuning_group.add_argument(
+        "--cpus-per-trial",
+        type=int,
+        help="Number of CPUs (and threads) per trial (default: derived from the available CPUs)",
+    )
+    tuning_group.add_argument(
+        "--run-id",
+        help="Name of the output directory instead of a timestamp; a run with the same ID resumes after an interruption",
+    )
+    tuning_group.add_argument(
+        "--drain",
+        action="store_true",
+        help=(
+            "Start no trial that would not finish within the time budget (judged by the longest trial so far), and "
+            "keep the budget within the wall time of the Slurm job"
+        ),
+    )
+    tuning_group.add_argument(
+        "--best-config-path", help="Also write the best config, with its score, to this YAML file"
     )
 
     # Performance monitoring arguments
@@ -137,7 +204,7 @@ class ModelTuner:
         Whether to use ASHA scheduler. Default is ``False``.
     asha_config : dict, optional
         ASHA config (max_t, grace_period, reduction_factor, brackets).
-    gpus_per_trial : int, optional
+    gpus_per_trial : float, optional
         GPUs per trial (0 = all available). Default is ``0``.
     enable_performance_monitoring : bool, optional
         Enable performance (time) monitoring. Default is ``False``.
@@ -292,11 +359,15 @@ class ModelTuner:
         time_budget_hours: float = 24.0,  # Default time budget of 24 hours
         use_asha: bool = False,  # Whether to use ASHA scheduler
         asha_config: dict[str, Any] | None = None,  # Configuration for ASHA scheduler
-        gpus_per_trial: int = 0,  # Number of GPUs to use per trial (0 means use all available)
+        gpus_per_trial: float = 0,  # Number of GPUs to use per trial (0 means use all available)
         enable_performance_monitoring: bool = False,  # Whether to enable performance monitoring (average time per run)
         performance_output_dir: str | None = None,  # Directory for performance results
         ray_results_dir: str | None = None,  # Directory for Ray temporary results
         run_opt_main: Callable[[str], None] | None = None,
+        cpus_per_trial: int | None = None,  # CPUs (and threads) per trial (None: derived from the available CPUs)
+        run_id: str | None = None,  # Output directory name; the same ID resumes an interrupted run
+        drain: bool = False,  # Start no trial that would not finish within the time budget
+        best_config_path: str | None = None,  # Extra copy of the best config, with its score
     ) -> None:
         r"""Initialize the ModelTuner; see class docstring for parameters."""
 
@@ -312,7 +383,7 @@ class ModelTuner:
         self._validate_config(self.hp_config)
 
         # Extract parameter space from config
-        self.param_space = self.hp_config.get("hyperparameters", {})
+        self.param_space = self.hp_config.get("hyperparameters") or {}
         self._validate_param_space(self.param_space)
 
         # Determine model_name with fallback hierarchy: provided -> config file -> directory structure
@@ -351,6 +422,11 @@ class ModelTuner:
         self.use_asha = use_asha
         self.gpus_per_trial = gpus_per_trial
         self.ray_results_dir = ray_results_dir
+        self.cpus_per_trial = cpus_per_trial
+        self.run_id = run_id
+        self.drain = drain
+        self.best_config_path = best_config_path
+        self.deadline: float | None = None
 
         # Initialize output directory
         self.output_dir = self._construct_output_dir()
@@ -386,6 +462,7 @@ class ModelTuner:
                 # Add custom results directory if specified
                 if self.ray_results_dir:
                     ray_init_kwargs["_temp_dir"] = self.ray_results_dir
+                ray_init_kwargs.update(self._slurm_ray_kwargs())
 
                 ray.init(**ray_init_kwargs)
                 resources = ray.cluster_resources()  # pyrefly: ignore
@@ -400,7 +477,34 @@ class ModelTuner:
                 ray_init_kwargs = {"ignore_reinit_error": self.ignore_reinit_error, "local_mode": True}
                 if self.ray_results_dir:
                     ray_init_kwargs["_temp_dir"] = self.ray_results_dir
+                ray_init_kwargs.update(self._slurm_ray_kwargs())
                 ray.init(**ray_init_kwargs)
+
+    def _slurm_ray_kwargs(self) -> dict[str, Any]:
+        r"""Return the `ray.init` arguments that keep Ray inside the current Slurm job (none outside of one).
+
+        Ray gets the job's CPUs, GPUs and at most 30% of its memory as object
+        store, starts its own instance rather than joining one on the same
+        node, and keeps its temporary files on the node-local ``$TMPDIR``.
+        """
+        allocation = _slurm_allocation()
+        if allocation is None:
+            return {}
+        kwargs: dict[str, Any] = {
+            "address": "local",
+            "num_cpus": allocation["cpus"],
+            "num_gpus": allocation["gpus"],
+        }
+        if allocation["memory"]:
+            kwargs["object_store_memory"] = max(100 * 1024**2, int(0.3 * allocation["memory"]))
+        # Short name: Ray puts Unix sockets, whose paths are limited to 107 bytes, below this directory
+        self.ray_temp_dir = Path(os.environ.get("TMPDIR") or "/tmp") / f"ray{os.environ['SLURM_JOB_ID']}"
+        kwargs["_temp_dir"] = str(self.ray_temp_dir)
+        if self.cpus_per_trial is not None:
+            threads = str(self.cpus_per_trial)
+            names = ("SLURM_CPUS_PER_TASK", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
+            kwargs["runtime_env"] = {"env_vars": dict.fromkeys(names, threads)}
+        return kwargs
 
     def _construct_output_dir(self) -> Path:
         r"""Construct the output directory path for tune results.
@@ -420,8 +524,8 @@ class ModelTuner:
         dataset_name = self.hp_config["dataset"]["name"]
         pair_ids_str = "_".join(map(str, self.pair_ids)) if self.pair_ids else "all"
 
-        # Create timestamp
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        # Create timestamp, unless the run has a fixed name
+        timestamp = self.run_id or datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
         # Construct path
         output_dir = (
@@ -473,8 +577,9 @@ class ModelTuner:
     def _validate_config(self, config: dict[str, Any]) -> None:
         r"""Validate that the configuration has required sections.
 
-        Checks for the presence of ``dataset``, ``model``, and ``hyperparameters``
-        in `config`.
+        Checks for the presence of ``dataset`` and ``model`` in `config`.
+        ``hyperparameters`` may be missing or empty: the model then runs as a
+        single trial.
 
         Parameters
         ----------
@@ -486,7 +591,7 @@ class ModelTuner:
         ValueError
             If any required section is missing.
         """
-        required_sections = ["dataset", "model", "hyperparameters"]
+        required_sections = ["dataset", "model"]
         for section in required_sections:
             if section not in config:
                 raise ValueError(f"Missing required section in config: {section}")
@@ -506,12 +611,8 @@ class ModelTuner:
         Raises
         ------
         ValueError
-            If parameter space is empty or any parameter has invalid type,
-            bounds, or missing keys.
+            If any parameter has invalid type, bounds, or missing keys.
         """
-        if not param_space:
-            raise ValueError("Parameter space cannot be empty")
-
         for param_name, param_config in param_space.items():
             if not isinstance(param_config, dict):
                 raise TypeError(f"Parameter {param_name} must be a dictionary")
@@ -585,8 +686,35 @@ class ModelTuner:
         Returns
         -------
         dict
-            Single key (the metric name) with the trial's score (float).
+            The metric name with the trial's score (float), and
+            ``trial_failed: True`` if the score is the failure score.
         """
+        if not self.drain:
+            return self._run_trial(config)
+        # Markers of running trials and the durations of finished ones are shared through files,
+        # because every trial runs in its own process
+        running_dir = self.output_dir / "running"
+        times_path = self.output_dir / "trial_seconds.txt"
+        durations = [float(line) for line in times_path.read_text().split()] if times_path.exists() else []
+        start = time.time()
+        if durations and self.deadline is not None and start + DRAIN_SAFETY * max(durations) > self.deadline:
+            # Reporting this result ends the experiment, so first let the running trials finish
+            while any(running_dir.iterdir()) and time.time() < self.deadline:
+                time.sleep(1)
+            return {self.metric: math.nan, "trial_skipped": True}
+        marker = running_dir / str(tune.get_context().get_trial_id())
+        marker.touch()
+        try:
+            result = self._run_trial(config)
+        finally:
+            with open(times_path, "a") as f:
+                f.write(f"{time.time() - start:.1f}\n")
+            marker.unlink(missing_ok=True)
+        return result
+
+    def _run_trial(self, config: dict[str, Any]) -> dict[str, float]:
+        r"""Run one trial for `_objective`."""
+        failure = {self.metric: self.failure_score, "trial_failed": True}
         try:
             # Get batch_id
             batch_id = str(tune.get_context().get_trial_id())
@@ -607,7 +735,7 @@ class ModelTuner:
                 print(f"Training failed: {e!s}")
                 traceback.print_exc()
                 # Return a very poor score to indicate failure
-                return {self.metric: self.failure_score}
+                return failure
 
             # Extract results and clean up files
             # Get the directory where run_opt.py is located
@@ -616,7 +744,7 @@ class ModelTuner:
 
             if not results_path.exists():
                 print(f"Results file not found: {results_path}")
-                return {self.metric: self.failure_score}
+                return failure
 
             with open(results_path, "r") as f:
                 results = yaml.safe_load(f)
@@ -629,7 +757,7 @@ class ModelTuner:
         except Exception as e:
             print(f"Error in objective function: {e!s}")
             # Return a very poor score to indicate failure
-            return {self.metric: self.failure_score}
+            return failure
 
         # Return score with metric name
         return {self.metric: score}
@@ -939,6 +1067,12 @@ class ModelTuner:
         resources = ray.cluster_resources()  # pyrefly: ignore
         cpu_count = int(resources.get("CPU", 1))
         gpu_count = int(resources.get("GPU", 0))
+        if self.cpus_per_trial is not None:
+            # Explicit share: Ray runs as many trials at once as fit
+            gpus = min(self.gpus_per_trial or gpu_count, gpu_count)
+            share = {"cpu": min(self.cpus_per_trial, cpu_count), "gpu": gpus}
+            print(f"\nResources: {cpu_count} CPUs and {gpu_count} GPUs, per trial {share}")
+            return share
 
         # Log available resources
         print("\nAvailable resources:")
@@ -953,7 +1087,7 @@ class ModelTuner:
             # If gpus_per_trial is 0, use all available GPUs
             gpus_to_use = gpu_count if self.gpus_per_trial == 0 else min(self.gpus_per_trial, gpu_count)
             # Calculate how many parallel trials we can run
-            num_parallel_trials = max(1, gpu_count // gpus_to_use)
+            num_parallel_trials = max(1, int(gpu_count // gpus_to_use))
             cpus_per_trial = max(1, available_cpus // num_parallel_trials)
 
             # Log resource allocation
@@ -1003,7 +1137,10 @@ class ModelTuner:
         self.blank_config = self.hp_config.copy()
 
         # Separate hyperparameters from the main config
-        hyperparameters = self.blank_config.pop("hyperparameters", {})
+        hyperparameters = self.blank_config.pop("hyperparameters", None) or {}
+        exhaustive_grid = self.blank_config["model"].pop("exhaustive_grid", False)
+        if exhaustive_grid:
+            hyperparameters = self._to_grid(hyperparameters)
 
         # Generate parameter dictionary for Ray Tune
         param_dict = self._create_search_space(hyperparameters)
@@ -1013,6 +1150,8 @@ class ModelTuner:
 
         # Convert time budget from hours to seconds
         time_budget_s = int(self.time_budget_hours * 3600)
+        if self.drain:
+            time_budget_s = self._start_drain(time_budget_s)
 
         # Configure scheduler if ASHA is enabled
         scheduler = None
@@ -1033,7 +1172,15 @@ class ModelTuner:
 
         # Get n_trials from config if present
         n_trials = self.blank_config["model"].get("n_trials")
-        if n_trials is not None:
+        if not hyperparameters:
+            tune_config.num_samples = 1
+            print("\nNo hyperparameters: running a single trial")
+        elif exhaustive_grid:
+            # One sample of a pure grid covers every combination once
+            tune_config.num_samples = 1
+            size = math.prod(len(value["grid"]) for value in hyperparameters.values())
+            print(f"\nExhaustive grid: {size} trials")
+        elif n_trials is not None:
             tune_config.num_samples = n_trials
             print(f"\nUsing n_trials from config: {n_trials}")
         else:
@@ -1043,15 +1190,30 @@ class ModelTuner:
         # Always set time budget
         if time_budget_s > 0:
             tune_config.time_budget_s = time_budget_s
-            print(f"Using time budget: {self.time_budget_hours} hours")
+            print(f"Using time budget: {time_budget_s / 3600:.4g} hours")
 
         # Create tuner with custom results directory
         tuner_kwargs: dict[str, Any] = {"trainable": trainable, "param_space": param_dict, "tune_config": tune_config}
 
-        if self.ray_results_dir:
-            tuner_kwargs["run_config"] = tune.RunConfig(storage_path=self.ray_results_dir)
+        run_kwargs: dict[str, Any] = {}
+        if self.drain:
+            run_kwargs["stop"] = _DrainStopper()
+        if self.run_id is not None:
+            # A fixed place that survives the job, so that a requeued job can restore the experiment
+            run_kwargs |= {"storage_path": str(self.output_dir.resolve()), "name": "ray"}
+        elif self.ray_results_dir:
+            run_kwargs["storage_path"] = self.ray_results_dir
+        elif _slurm_allocation() is not None:
+            run_kwargs["storage_path"] = str(self.ray_temp_dir / "results")
+        if run_kwargs:
+            tuner_kwargs["run_config"] = tune.RunConfig(**run_kwargs)
 
-        tuner = tune.Tuner(**tuner_kwargs)
+        experiment_dir = self.output_dir.resolve() / "ray"
+        if self.run_id is not None and tune.Tuner.can_restore(str(experiment_dir)):
+            print(f"Resuming the interrupted run in {experiment_dir}")
+            tuner = tune.Tuner.restore(str(experiment_dir), trainable=trainable, param_space=param_dict)
+        else:
+            tuner = tune.Tuner(**tuner_kwargs)
 
         # Run optimization
         results = tuner.fit()
@@ -1077,6 +1239,13 @@ class ModelTuner:
             raise RuntimeError("No trials completed successfully. Check the logs for more details.")
 
         try:
+            outcomes = [r.metrics or {} for r in results]  # pyrefly: ignore
+            scored = [m for m in outcomes if math.isfinite(m.get(self.metric, math.nan))]
+            n_failed = sum(bool(m.get("trial_failed")) for m in scored)
+            print(f"Trials: {len(scored) - n_failed} succeeded, {n_failed} failed")
+            if n_failed == len(scored):
+                raise RuntimeError("Every trial failed.")
+
             # Try to get the best result
             result = results.get_best_result(metric=self.metric, mode=self.mode)
 
@@ -1104,6 +1273,8 @@ class ModelTuner:
                     f"optimal_params_{self.blank_config['dataset']['name']}_{pair_ids_str}",
                 )
                 print("Optimal parameters saved to:", config_path)
+                if self.best_config_path is not None:
+                    self._save_best_config(result.metrics, len(scored) - n_failed, n_failed)
 
                 # Save tuning history
                 history_path = self.output_dir / f"tuning_history_{self.model_name}.yaml"
@@ -1120,6 +1291,9 @@ class ModelTuner:
                 print("Tuning history saved to:", history_path)
             else:
                 print("Not saving results (unit testing mode).")
+            if _slurm_allocation() is not None and self.run_id is not None:
+                shutil.rmtree(experiment_dir, ignore_errors=True)
+                shutil.rmtree(self.output_dir / "running", ignore_errors=True)
         except Exception as e:
             # If we can't get the best result, print all available results for debugging
             print("\nTuning failed. Available results:")
@@ -1132,6 +1306,63 @@ class ModelTuner:
             raise RuntimeError(f"Failed to get best result: {e!s}")
 
     @staticmethod
+    def _to_grid(hyperparameters: dict[str, Any]) -> dict[str, Any]:
+        r"""Turn an all-discrete search space into a grid that covers every combination once.
+
+        Raises
+        ------
+        ValueError
+            If the space is empty or a parameter is neither ``choice`` nor ``grid_search``.
+        """
+        grid = {}
+        for name, value in hyperparameters.items():
+            if value["type"] not in ("choice", "grid_search"):
+                raise ValueError(f"exhaustive_grid needs discrete hyperparameters, but {name} is {value['type']}")
+            grid[name] = {"type": "grid_search", "grid": value["choices" if value["type"] == "choice" else "grid"]}
+        if not grid:
+            raise ValueError("exhaustive_grid is set but there are no hyperparameters")
+        return grid
+
+    def _start_drain(self, time_budget_s: int) -> int:
+        r"""Set the deadline of this run and reset the markers of running trials; return the time budget in seconds.
+
+        The deadline is the end of the time budget or, in a Slurm job,
+        `SAVE_RESERVE_S` before the end of the job, whichever comes first.
+        """
+        now = time.time()
+        self.deadline = now + time_budget_s if time_budget_s > 0 else math.inf
+        job_end = os.environ.get("SLURM_JOB_END_TIME")
+        if job_end:
+            self.deadline = min(self.deadline, float(job_end) - SAVE_RESERVE_S)
+        running_dir = self.output_dir / "running"
+        shutil.rmtree(running_dir, ignore_errors=True)
+        running_dir.mkdir(parents=True)
+        if math.isinf(self.deadline):
+            self.deadline = None
+            return time_budget_s
+        return max(1, int(self.deadline - now))
+
+    def _save_best_config(self, metrics: dict[str, Any], n_succeeded: int, n_failed: int) -> None:
+        r"""Write the best config, the trial it comes from and its score to `best_config_path`."""
+        assert self.best_config_path is not None
+        path = Path(self.best_config_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = {
+            **self.blank_config,
+            "tuning": {
+                "batch_id": str(metrics["trial_id"]),
+                self.metric: float(metrics[self.metric]),
+                "trials_succeeded": n_succeeded,
+                "trials_failed": n_failed,
+                "output_dir": str(self.output_dir),
+            },
+        }
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(yaml.safe_dump(content, sort_keys=False))
+        temporary.replace(path)
+        print("Best config saved to:", path)
+
+    @staticmethod
     def run_from_cli(description: str = "CTF Model Hyperparameter Tuner") -> None:
         r"""Run tuning from the command line.
 
@@ -1139,6 +1370,8 @@ class ModelTuner:
         imports the model-local ``run_opt.main`` from the caller's directory,
         and runs `ModelTuner` for each specified config. For parallel runs
         across nodes, use SLURM scripts; this CLI is for single-node use.
+        Exits with status 1 if tuning failed for any config file, for example
+        because every trial failed.
 
         Parameters
         ----------
@@ -1202,6 +1435,7 @@ class ModelTuner:
             print(f"  {i}. {cfg}")
 
         # Run tuning for each config file
+        failed = []
         for i, config_path in enumerate(config_files, 1):
             print(f"\nRunning tuning with config file {i}/{len(config_files)}: {config_path}")
             try:
@@ -1228,12 +1462,19 @@ class ModelTuner:
                     performance_output_dir=args.performance_output_dir,
                     ray_results_dir=args.ray_results_dir,
                     run_opt_main=run_opt_main,
+                    cpus_per_trial=args.cpus_per_trial,
+                    run_id=args.run_id,
+                    drain=args.drain,
+                    best_config_path=args.best_config_path,
                 )
                 tuner.run_optimization()
             except Exception as e:
                 print(f"Error tuning with config file {config_path}: {e!s}")
-                print("Continuing with next config file...")
-                continue
+                failed.append(str(config_path))
+                if i < len(config_files):
+                    print("Continuing with next config file...")
+        if failed:
+            sys.exit(f"Tuning failed for: {', '.join(failed)}")
 
 
 if __name__ == "__main__":

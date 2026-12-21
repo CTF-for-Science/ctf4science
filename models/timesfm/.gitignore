@@ -1,0 +1,9 @@
+.venv/
+logs/
+results/
+results_*.yaml
+profile*.json
+*.log
+__pycache__/
+.pytest_cache/
+checkpoints/

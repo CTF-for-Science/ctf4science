@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,8 +37,9 @@ SOURCE_NAMES = ["_heat_3_len_7_U_025_wea_Ber_fA_016_ach_02.csv", "_heat_4_len_7_
 
 
 def _series(n_rows: int, seed: int) -> np.ndarray:
-    """A random (n_rows, 6) building series; the solar channels are 0 at every other row, so clipping matters."""
-    values = np.random.default_rng(seed).uniform(1.0, 10.0, (n_rows, 6))
+    """A random (n_rows, 5) building series; the solar channels are 0 at every other row, so clipping matters."""
+    values = np.random.default_rng(seed).uniform(1.0, 10.0, (n_rows, 5))
+    values[:, cb.U_CHANNEL] /= 10
     values[::2, cb.SOLAR_CHANNELS] = 0.0
     return values
 
@@ -49,6 +51,7 @@ def _write_dir(directory: Path, names: list[str], n_rows: int, seed: int) -> lis
     for k, name in enumerate(names):
         values = _series(n_rows, seed + k)
         frame = pd.DataFrame(values, columns=cb.CHANNELS)
+        frame.insert(3, "totalHeatingPowery", 40_000.0)
         frame.insert(0, "time", cb.DELTA_T * np.arange(1, n_rows + 1))
         frame.to_csv(directory / name)
         arrays.append(values)
@@ -118,13 +121,17 @@ class TestConvertBuildings(unittest.TestCase):
         np.testing.assert_array_equal(octdec, targets[SOURCE_ROWS - OCTDEC_ROWS : SOURCE_ROWS])
         np.testing.assert_array_equal(year2, targets[SOURCE_ROWS:])
         self.assertEqual(year2.dtype, np.float32)
-        self.assertEqual(year2.shape, (TARGET_ROWS - SOURCE_ROWS, 2, 6))
+        self.assertEqual(year2.shape, (TARGET_ROWS - SOURCE_ROWS, 2, 5))
 
     def test_yaml_shapes_and_start_indices(self):
         """The YAML lists every file's shape, and start indices make the helper times equal the CSV time."""
         metadata = self.config["metadata"]
         self.assertEqual(len(self.config["pairs"]), 12)
-        self.assertEqual(metadata["matrix_shapes"]["sources.npz"], [SOURCE_ROWS, 6, 6])
+        self.assertFalse(any("stride" in pair for pair in self.config["pairs"]))
+        self.assertEqual(self.config["evaluation_params"]["stride"], cb.STRIDE)
+        self.assertNotIn("totalHeatingPowery", metadata["channels"])
+        self.assertEqual(metadata["channels"][self.config["evaluation_params"]["target_channel"]], "thermalZoneTAir")
+        self.assertEqual(metadata["matrix_shapes"]["sources.npz"], [SOURCE_ROWS, 6, 5])
         self.assertEqual(metadata["matrix_shapes"]["targets_RW_year2_noisy_weather.npz"], [12, 2, 3])
         # CSV row r is at time (r + 1) * delta_t, so each start index is the file's first CSV row plus one
         expected = {"sources": 1, "octdec": SOURCE_ROWS - OCTDEC_ROWS + 1, "year2": SOURCE_ROWS + 1}
@@ -143,6 +150,46 @@ class TestConvertBuildings(unittest.TestCase):
         expected += [f"targets_PI\t{c}\t{targets[c]}" for c in range(2)]
         expected += [f"targets_RW\t{c}\t{targets[c]}" for c in range(2)]
         self.assertListEqual(lines, expected)
+
+    def test_tuning_subset(self):
+        """The subset is disjoint, deterministic and evenly spread over every building parameter."""
+        rng = np.random.default_rng(3)
+        ids = [
+            f"heat_{h}_len_{n}_U_{u}_wea_{w}_ach_{a}"
+            for h in (30, 165, 300)
+            for n in (6, 9, 12)
+            for u in ("01", "04", "07", "1", "13")
+            for w in ("Bel", "Ber", "Lon", "Pra", "Zur")
+            for a in ("01", "03", "05", "07")
+        ]
+        sources = [ids[i] for i in rng.permutation(len(ids))[:450]]
+        targets = [ids[i] for i in rng.permutation(len(ids))[:144]]
+        path = self.root / "subset.yaml"
+        with contextlib.redirect_stdout(io.StringIO()):
+            subset = cb.write_tuning_subset(path, sources, targets)
+            again = cb.write_tuning_subset(path, sources, targets)
+        self.assertEqual(subset, again)
+        self.assertEqual(yaml.safe_load(path.read_text())["target_ids"], subset["target_ids"])
+        self.assertEqual([len(v) for v in subset.values()], [48, 16, 64])
+        self.assertFalse(set(subset["source_train_ids"]) & set(subset["source_validation_ids"]))
+        self.assertLessEqual(set(subset["source_train_ids"] + subset["source_validation_ids"]), set(sources))
+        for name, chosen in subset.items():
+            for parameter in ("heat", "len", "U", "wea", "ach"):
+                values = [cb.building_parameters(b)[parameter] for b in chosen]
+                counts = [values.count(v) for v in {cb.building_parameters(b)[parameter] for b in ids}]
+                self.assertLessEqual(max(counts) - min(counts), 2, (name, parameter, counts))
+
+    def test_tarball(self):
+        """The tarball holds the dataset without the private test year."""
+        path = self.root / "out.tar.gz"
+        with contextlib.redirect_stdout(io.StringIO()):
+            cb.write_tarball(self.out, path)
+        with tarfile.open(path) as archive:
+            names = archive.getnames()
+        self.assertIn("out/buildings.yaml", names)
+        self.assertIn("out/tuning_subset.yaml", names)
+        self.assertIn("out/train/sources.npz", names)
+        self.assertFalse([n for n in names if "year2" in n or n.startswith("out/test")])
 
     def test_noise(self):
         """Noise is deterministic, keeps the solar channels >= 0 and differs between PI and RW."""
@@ -210,7 +257,7 @@ class TestConvertBuildings(unittest.TestCase):
 
         def with_value(value):
             def corrupt(frame):
-                frame.iloc[3, 4] = value
+                frame.iloc[3, 5] = value
                 return frame
 
             return corrupt
@@ -221,6 +268,7 @@ class TestConvertBuildings(unittest.TestCase):
             "time": (bad_time, "time column is not"),
             "nan": (with_value(np.nan), "NaN or inf"),
             "inf": (with_value(np.inf), "NaN or inf"),
+            "u": (lambda frame: frame.assign(u=1.5), "outside"),
         }
         for case, (corrupt, message) in cases.items():
             with self.subTest(case=case):
@@ -253,7 +301,7 @@ class TestConvertBuildings(unittest.TestCase):
         with self.assertRaisesRegex(cb.ConversionError, "Expected 2 files per target directory"):
             _convert(pi, rw, sources, self.root / "count" / "out")
         shapes = _convert(pi, rw, sources, self.root / "count" / "out", relax_counts=True)
-        self.assertEqual(shapes["targets_PI_year2.npz"], (12, 1, 6))
+        self.assertEqual(shapes["targets_PI_year2.npz"], (12, 1, 5))
         pi, rw, sources = self._bad_input("count_src", TARGET_NAMES, TARGET_NAMES, [SOURCE_NAMES[:1]])
         with self.assertRaisesRegex(cb.ConversionError, "Expected 2 files in source directory 0"):
             _convert(pi, rw, sources, self.root / "count_src" / "out")

@@ -11,6 +11,7 @@ Modules
    Performance Module <performance_module>
    Tune Module <tune_module>
    Visualization Module <visualization_module>
+   Windowed Runner <windowed_runner>
 
 The following module documentation is available:
 
@@ -20,3 +21,4 @@ The following module documentation is available:
 * :doc:`Performance Module <performance_module>`: Performance monitoring and timing
 * :doc:`Tune Module <tune_module>`: Hyperparameter optimization
 * :doc:`Visualization Module <visualization_module>`: Visualization of model predictions and metrics
+* :doc:`Windowed Runner <windowed_runner>`: Fitting, prediction and scoring of windowed forecasting models

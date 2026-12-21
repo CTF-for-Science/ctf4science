@@ -208,15 +208,15 @@ The root of the mean of :math:`(\hat{y}_{w,h,b} - y_{w,h,b})^2`, pooled over all
 **mase – Mean Absolute Scaled Error**
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Each building's MAE divided by the MAE of a naive forecast for that building, averaged over buildings:
+Each building's MAE divided by the MAE of persistence for that building, averaged over buildings:
 
 .. math::
 
    \text{MASE} = \frac{1}{|B'|} \sum_{b \in B'} \frac{\text{MAE}_b}{s_b},
    \qquad
-   s_b = \frac{1}{T - m} \sum_{t=m}^{T-1} |x_{t,b} - x_{t-m,b}|
+   s_b = \frac{1}{W H} \sum_{w,h} \left| x_{w,b} - y_{w,h,b} \right|
 
-where :math:`x_{t,b}` is the continuous truth series of the target channel and the naive lag :math:`m` equals the pair's horizon: lag 1 (the previous 15-minute value) for the one-step G1 pairs and lag 96 (the same time the day before) for the 96-step G2 and G3 pairs. The scale is computed from the whole continuous series, which windowed truth could not provide (a horizon-1 window has no lag-1 difference). Buildings whose scale is 0 are left out (:math:`B'` is the set of buildings with :math:`s_b > 0`). A MASE of 1 means as good as the naive forecast on average; persistence scores 1.00 on the G1 pairs at stride 1.
+where :math:`x_{w,b}` is the last lookback value of the indoor temperature in window :math:`w`, repeated over the whole horizon. Persistence is scored on the same windows as the model, so its own MASE is exactly 1; a model below 1 beats it. Buildings that persistence forecasts without any error (:math:`s_b = 0`) are left out of :math:`B'`.
 
 Clipping and failed predictions
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

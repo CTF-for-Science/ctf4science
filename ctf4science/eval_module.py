@@ -353,33 +353,28 @@ def rmse(truth: np.ndarray, prediction: np.ndarray) -> float:
     return float(np.sqrt(np.mean(error**2)))
 
 
-def mase_scale(series: np.ndarray, lag: int) -> np.ndarray:
-    r"""Compute the per-building MASE scale: the mean absolute lag-`lag` difference of a series.
+def mase_scale(truth: np.ndarray, last_values: np.ndarray) -> np.ndarray:
+    r"""Compute the per-building MASE scale: the MAE of persistence on the scored windows.
 
-    This is the mean absolute error of the naive forecast that repeats the
-    value `lag` steps earlier, over the whole continuous series.
+    Persistence repeats the last lookback value of the target over the whole
+    horizon. It is scored on the same windows as the model, so persistence
+    itself has a MASE of exactly 1.
 
     Parameters
     ----------
-    series : (T, B) ndarray
-        Continuous series of the target channel, time on axis 0.
-    lag : int
-        Lag of the naive forecast (the pair's horizon).
+    truth : (W, H, B) ndarray
+        Ground truth windows.
+    last_values : (W, B) ndarray
+        Last lookback value of the target in every window.
 
     Returns
     -------
     (B,) ndarray
-        Scale of each building (column).
-
-    Raises
-    ------
-    ValueError
-        If the series has no more than `lag` rows.
+        Scale of each building.
     """
-    series = np.asarray(series, dtype=np.float64)
-    if series.shape[0] <= lag:
-        raise ValueError(f"MASE scale needs more than lag={lag} rows, got {series.shape[0]}")
-    return np.mean(np.abs(series[lag:] - series[:-lag]), axis=0)
+    persistence = np.broadcast_to(np.asarray(last_values)[:, None, :], np.shape(truth))
+    sums = windowed_error_sums(truth, persistence, last_values)
+    return sums["abs_error"] / sums["count"]
 
 
 def mase(truth: np.ndarray, prediction: np.ndarray, scale: np.ndarray) -> float:
@@ -417,24 +412,100 @@ def mase(truth: np.ndarray, prediction: np.ndarray, scale: np.ndarray) -> float:
     return float(np.mean(building_mae[valid] / scale[valid]))
 
 
-def _windowed_scores(
-    metrics: list[str], target_series: np.ndarray, truth_windows: np.ndarray, prediction: np.ndarray, horizon: int
-) -> dict[str, float]:
-    r"""Compute the requested windowed metrics (``mae``, ``rmse``, ``mase``) of a windowed pair.
+def windowed_error_sums(truth: np.ndarray, prediction: np.ndarray, last_values: np.ndarray) -> dict[str, np.ndarray]:
+    r"""Sum the errors of a model and of persistence per building, over windows and horizon steps.
 
-    `truth_windows` and `prediction` are ``(W, horizon, B)``; `target_series`
-    is the continuous ``(T, B)`` target series the MASE scale is computed
-    from, with the naive lag equal to the pair's `horizon`.
+    The sums of separate batches of windows can be added, and those of
+    separate buildings concatenated, before `scores_from_error_sums` turns
+    them into metrics. Large predictions therefore never have to be in memory
+    at once.
+
+    Parameters
+    ----------
+    truth, prediction : (W, H, B) ndarray
+        Ground truth and predicted windows.
+    last_values : (W, B) ndarray
+        Last lookback value of the target in every window (the persistence forecast).
+
+    Returns
+    -------
+    dict of str to (B,) ndarray
+        ``count``, ``abs_error``, ``squared_error`` and ``persistence_abs_error``.
+    """
+    truth = np.asarray(truth, dtype=np.float64)
+    error = np.asarray(prediction, dtype=np.float64) - truth
+    persistence_error = np.asarray(last_values, dtype=np.float64)[:, None, :] - truth
+    return {
+        "count": np.full(truth.shape[-1], truth.shape[0] * truth.shape[1], dtype=np.int64),
+        "abs_error": np.abs(error).sum(axis=(0, 1)),
+        "squared_error": (error**2).sum(axis=(0, 1)),
+        "persistence_abs_error": np.abs(persistence_error).sum(axis=(0, 1)),
+    }
+
+
+def scores_from_error_sums(sums: dict[str, np.ndarray], metrics: list[str] | tuple[str, ...]) -> dict[str, float]:
+    r"""Compute windowed metrics from the per-building sums of `windowed_error_sums`.
+
+    ``mae`` and ``rmse`` are pooled over every building, window and step.
+    ``mase`` divides each building's MAE by the MAE of persistence on the
+    same windows and averages the ratio over buildings; buildings that
+    persistence forecasts without any error are left out of that average.
+
+    Parameters
+    ----------
+    sums : dict of str to (B,) ndarray
+        Output of `windowed_error_sums`.
+    metrics : sequence of str
+        Metrics to compute (``mae``, ``rmse``, ``mase``).
+
+    Returns
+    -------
+    dict
+        Mapping from metric name to its unclipped score.
+
+    Raises
+    ------
+    ValueError
+        If ``mase`` is requested and persistence is exact for every building.
     """
     scores: dict[str, float] = {}
+    total = sums["count"].sum()
     for metric in metrics:
         if metric == "mae":
-            scores["mae"] = mae(truth_windows, prediction)
+            scores["mae"] = float(sums["abs_error"].sum() / total)
         elif metric == "rmse":
-            scores["rmse"] = rmse(truth_windows, prediction)
+            scores["rmse"] = float(np.sqrt(sums["squared_error"].sum() / total))
         elif metric == "mase":
-            scores["mase"] = mase(truth_windows, prediction, mase_scale(target_series, horizon))
+            scale = sums["persistence_abs_error"]
+            valid = scale > 0
+            if not valid.any():
+                raise ValueError("MASE is undefined: every building has a scale of 0")
+            scores["mase"] = float(np.mean(sums["abs_error"][valid] / scale[valid]))
     return scores
+
+
+# Windows scored at once by `_windowed_scores`, to bound the size of its float64 copies
+_SCORING_BATCH = 512
+
+
+def _windowed_scores(
+    metrics: list[str], target_series: np.ndarray, prediction: np.ndarray, params: dict[str, int]
+) -> dict[str, float]:
+    r"""Compute the requested windowed metrics of `prediction`, shape ``(W, horizon, B)``.
+
+    `target_series` is the continuous ``(T, B)`` target series and `params`
+    the lookback, horizon and stride that `prediction` was cut with.
+    """
+    truth = _forecast_windows(target_series, **params, part="horizon")
+    last = _forecast_windows(target_series, **params, part="lookback")[:, -1]
+    batches = [
+        windowed_error_sums(
+            truth[i : i + _SCORING_BATCH], prediction[i : i + _SCORING_BATCH], last[i : i + _SCORING_BATCH]
+        )
+        for i in range(0, len(truth), _SCORING_BATCH)
+    ]
+    sums = {key: np.sum([batch[key] for batch in batches], axis=0) for key in batches[0]}
+    return scores_from_error_sums(sums, metrics)
 
 
 def evaluate(
@@ -489,6 +560,7 @@ def evaluate_custom(
     prediction: np.ndarray,
     metrics: list[str] | None = None,
     flexible_k: bool = False,
+    stride: int | None = None,
 ) -> dict[str, float]:
     r"""Evaluate the prediction against a provided truth array using specified metrics.
 
@@ -506,8 +578,8 @@ def evaluate_custom(
         Ground truth data array. For windowed pairs (pairs with a ``horizon``),
         the continuous series ``(T, buildings, channels)``, not windowed: the
         truth windows are cut here from ``evaluation_params.target_channel``
-        with the same window function as the forecast loaders, and the MASE
-        scale is computed from the whole series.
+        with the same window function as the forecast loaders, and so is the
+        persistence forecast that scales MASE.
     prediction : ndarray
         Predicted data array, same shape as `truth`; for windowed pairs
         ``(W, horizon, buildings)``.
@@ -519,6 +591,10 @@ def evaluate_custom(
         Whether to use a flexible k value. If True, the k value is min(timesteps, k) for the metric..
         If False, the k value is the value from the dataset config. Used for when hyperparameter
         optimization results in less timesteps than the k value in the dataset config.
+    stride : int, optional
+        Window stride of `prediction` for windowed pairs, if it was cut with
+        another stride than the dataset's (see
+        `ctf4science.data_module.load_validation_forecast_windows`).
 
     Returns
     -------
@@ -580,7 +656,7 @@ def evaluate_custom(
                 f"Truth for windowed pair_id {pair_id} must be the continuous (time, building, channel) series, "
                 f"got shape {truth.shape}"
             )
-        params = _window_params(config, pair)
+        params = _window_params(config, pair, stride)
         target_series = truth[:, :, evaluation_params["target_channel"]]
         truth_windows = _forecast_windows(
             target_series, params["lookback"], params["horizon"], params["stride"], "horizon"
@@ -591,7 +667,7 @@ def evaluate_custom(
                 f"= {truth_windows.shape} for pair_id {pair_id} of {dataset_name}"
             )
         if not nonfinite:
-            windowed_results = _windowed_scores(metrics, target_series, truth_windows, prediction, params["horizon"])
+            windowed_results = _windowed_scores(metrics, target_series, prediction, params)
     if nonfinite:
         print(f"WARNING: prediction contains NaN or inf, scoring every metric as {nonfinite_score}")
     for metric in metrics:

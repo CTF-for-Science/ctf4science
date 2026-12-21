@@ -1,0 +1,17 @@
+dataset:
+  name: buildings
+  pair_id: [3]  # clean weather only; pair 4 has the same validation data
+model:
+  name: TimesFM-2.5
+  point_forecast: median  # minimises the expected absolute error
+  precision: fp16  # attention layers only; embeddings, scaling and output head stay in float32
+  batch_size: 1024
+  flip_invariance: true  # model card setting: average of f(x) and -f(-x)
+  ridge: 10.0  # penalty on standardised covariates with 96 rows; see README
+  max_covariate_z: 10.0  # not in the package: caps extrapolation of the regression; null switches it off (see README)
+  seed: 0  # nothing is random
+  tuning_subset: true
+  validation_stride: 25
+  predict_windows: 512
+  predict_buildings: 144
+hyperparameters: {}  # pretrained: one trial

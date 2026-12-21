@@ -66,7 +66,7 @@ Dataset Summary Table
    * - buildings
      - Time series (windowed)
      - 900 s
-     - 144 target buildings × 6 channels
+     - 144 target buildings × 5 channels
      - none (mae, rmse, mase)
      - none
 
@@ -500,12 +500,12 @@ Physical times are computed as ``t[i] = (start_index + i) * delta_t``.
 buildings
 ---------
 
-Thermal behaviour of buildings: weather, heating power and indoor temperature at 15-minute steps. Models are trained on *source* buildings and forecast the indoor temperature of 144 *target* buildings in their second year. Unlike the other datasets, every array is ``(time, building, channel)`` and a pair is scored on many short forecast windows rather than one long trajectory.
+Thermal behaviour of buildings: weather, heating control and indoor temperature at 15-minute steps. Models are trained on *source* buildings and forecast the indoor temperature of 144 *target* buildings in their second year. Unlike the other datasets, every array is ``(time, building, channel)`` and a pair is scored on many short forecast windows rather than one long trajectory.
 
 * **Time step** (``delta_t``): 900 s (15 minutes); one day is 96 steps.
 * **Times**: ``get_training_timesteps`` and ``get_prediction_timesteps`` return the CSV ``time`` column: year 1 starts at 900 s and year 2 at 31,536,000 s (exactly 365 days).
-* **Buildings**: 144 targets, in a PI and an RW variant with the same building order, and the source buildings (one column per source file).
-* **Channels** (axis 2, float32): 0 diffuse solar, 1 direct solar, 2 outdoor temperature, 3 heating power, 4 indoor temperature (the forecast target), 5 ``u`` (heating power is ``u`` times a per-building constant, so covariates use ``u``).
+* **Buildings**: 144 targets, in a PI and an RW variant with the same building order, and 450 source buildings in three excitation variants (1,350 columns).
+* **Channels** (axis 2, float32): 0 diffuse solar, 1 direct solar, 2 outdoor temperature, 3 indoor temperature (the forecast target), 4 the heating control signal ``u`` in [0, 1]. Temperatures are in kelvin. The heating power in the CSV files is dropped during conversion, because models may only use ``u``.
 * **Evaluation**: ``mae``, ``rmse`` and ``mase`` on the indoor temperature, lower is better (see :doc:`evaluation_metrics`).
 * **Visualizations**: none. The plot functions expect 2D ``(T, F)`` arrays, so ``get_applicable_plots('buildings')`` returns an empty list.
 
@@ -522,22 +522,23 @@ Every time series is stored once, as a continuous array; the forecast windows ar
      - Shape
      - Content
    * - ``train/sources.npz``
-     - (35039, S, 6)
+     - (35039, 1350, 5)
      - Source buildings, year 1
    * - ``train/targets_{PI,RW}_octdec.npz``
-     - (8832, 144, 6)
+     - (8832, 144, 5)
      - Target buildings, Oct–Dec of year 1 (forecasting pairs only)
    * - ``test/targets_{PI,RW}_year2.npz``
-     - (35040, 144, 6)
+     - (35040, 144, 5)
      - Target buildings, year 2: model input (lookbacks) and ground truth
    * - ``*_noisy_weather.npz``
      - (rows, buildings, 3)
      - Noisy copies of the three weather channels of each file above, for the G3 pairs
    * - ``building_ids.txt``
      - —
-     - Tab-separated ``set``, ``column``, ``building_id``: the building of each column of ``sources``, ``targets_PI`` and ``targets_RW``
-
-``S`` is the number of source files. When a source building comes in several excitation variants, the variants share one building ID.
+     - Tab-separated ``set``, ``column``, ``building_id``: the building of each column of ``sources``, ``targets_PI`` and ``targets_RW``. The three variants of a source building share one ID.
+   * - ``tuning_subset.yaml``
+     - —
+     - Buildings used for hyperparameter tuning (see `Tuning split`_)
 
 Pairs
 ~~~~~
@@ -546,20 +547,18 @@ There are 12 pairs, one per task. *Generalization* pairs train on the source bui
 
 .. list-table:: buildings pairs
    :header-rows: 1
-   :widths: 8 16 10 30 10 10 16
+   :widths: 8 18 12 34 12 16
 
    * - ID
      - Task
      - Group
      - Train file(s)
      - Horizon
-     - Stride
      - Covariates
    * - 1 / 2
      - Generalization
      - G1 PI / RW
      - sources
-     - 1
      - 1
      - none
    * - 3 / 4
@@ -567,13 +566,11 @@ There are 12 pairs, one per task. *Generalization* pairs train on the source bui
      - G2 PI / RW
      - sources
      - 96
-     - 96
      - exact
    * - 5 / 6
      - Generalization
      - G3 PI / RW
      - sources
-     - 96
      - 96
      - noisy
    * - 7 / 8
@@ -581,20 +578,17 @@ There are 12 pairs, one per task. *Generalization* pairs train on the source bui
      - G1 PI / RW
      - sources, targets\_{PI,RW}\_octdec
      - 1
-     - 1
      - none
    * - 9 / 10
      - Forecasting
      - G2 PI / RW
      - sources, targets\_{PI,RW}\_octdec
      - 96
-     - 96
      - exact
    * - 11 / 12
      - Forecasting
      - G3 PI / RW
      - sources, targets\_{PI,RW}\_octdec
-     - 96
      - 96
      - noisy
 
@@ -605,13 +599,19 @@ Forecast windows and the stride rule
 
 The API cuts the year-2 series into windows. Window ``i`` has:
 
-* **lookback**: rows ``[i * stride, i * stride + lookback)``, all 6 channels (``lookback`` = 96, one day);
+* **lookback**: rows ``[i * stride, i * stride + lookback)``, all 5 channels (``lookback`` = 96, one day);
 * **target**: the next ``horizon`` rows of indoor temperature;
-* **covariates**: the same ``horizon`` rows of channels 0, 1, 2 and 5 (G2 and G3 only). For G3 the weather channels come from the noisy file and ``u`` from the clean one; the noise is stored once per time step, so a step has the same noisy value in every window.
+* **covariates**: the same ``horizon`` rows of channels 0, 1, 2 and 4 (G2 and G3 only). For G3 the weather channels come from the noisy file and ``u`` from the clean one; the noise is stored once per time step, so a step has the same noisy value in every window.
 
-The stride is a dataset setting, not a model setting, so every model is scored on the same windows. It is ``evaluation_params.stride`` (96: one forecast per day, starting at midnight on the test set) unless a pair sets its own ``stride``. The four G1 pairs set ``stride: 1``: with a one-step horizon and a stride of 96, every scored step would be 00:00, so they instead score a one-step forecast from every possible lookback. Only windows that end inside the series are kept, so year 2 gives 34,944 windows per building at stride 1 and 364 at stride 96.
+The noise is a setting of the conversion script (additive Gaussian, 10% of each weather channel's standard deviation) and may still change; it is recorded under ``metadata.noisy_weather`` in ``buildings.yaml``. Models are never trained on noisy weather.
 
-Models never cut windows themselves:
+The stride is a dataset setting, not a model setting, so every model is scored on the same windows. All 12 pairs share ``evaluation_params.stride``; a pair cannot set its own. It is provisionally 7. As 7 has no common factor with 96, the forecasts start at every time of day. Only windows that end inside the series are kept, so year 2 gives 4,992 windows per building for G1 and 4,979 for G2 and G3.
+
+.. note::
+
+   **Under review:** in the PI data ``u`` is a function of the difference between a setpoint and the indoor temperature. The exact future ``u`` that G2 and G3 models receive therefore reveals much of the forecast target on the PI pairs with covariates (3, 5, 9 and 11). Whether these pairs change is not decided yet; treat their scores with care.
+
+Models never cut windows themselves. The simplest way to run one is :doc:`windowed_runner <windowed_runner>`, which loads the data, calls the model in chunks and scores it. The underlying functions are:
 
 .. code-block:: python
 
@@ -620,26 +620,45 @@ Models never cut windows themselves:
 
    train_data, _ = load_dataset("buildings", pair_id)
    lookback, covariates = load_forecast_windows("buildings", pair_id)
-   #   lookback   (W, 96, 144, 6), a view into the year-2 array
+   #   lookback   (W, 96, 144, 5), a view into the year-2 array
    #   covariates (W, horizon, 144, 4), or None for G1
    prediction = model.predict(lookback, covariates)  # (W, horizon, 144)
    results = evaluate("buildings", pair_id, prediction)
 
-``lookback`` is not copied. For the G1 pairs it is nominally ``(34944, 96, 144, 6)``, about 11.6 GB as float32 if copied in one go (for example by moving it to a GPU), so predict over ``W`` in batches.
+``lookback`` is not copied, and copying it in one go takes many GB, so predict over ``W`` in batches.
 
 Both ``lookback`` and ``covariates`` are read-only; copy a batch before modifying it in place. Predict each window from its own lookback and covariates only, and fit nothing on these arrays: adjacent windows overlap, so another window's lookback can contain this window's answer.
 
-For hyperparameter tuning, ``load_validation_forecast_windows("buildings", pair_id, n_holdout, n_val_rows=2688, seed=0)`` returns ``train_data, lookback, covariates, truth`` without touching the test set. Generalization pairs hold out ``n_holdout`` source building IDs (all variants of a building together) and window their whole year; forecasting pairs keep all sources and hold out the last ``n_val_rows`` rows (28 days) of the targets' Oct–Dec data. ``truth`` is the continuous held-out series; pass it to ``evaluate_custom``, which cuts the truth windows itself. The same two rules apply to the validation windows. Generalization-pair validation windows start at 00:15, not midnight, because the source series start at 900 s.
+Tuning split
+~~~~~~~~~~~~
 
-The test set is not hidden
-~~~~~~~~~~~~~~~~~~~~~~~~~~
+Hyperparameters are tuned without the test year. ``load_validation_forecast_windows("buildings", pair_id, tuning_subset=True, stride=25)`` returns ``train_data, lookback, covariates, truth``, with buildings from ``tuning_subset.yaml``. The subset is fixed (seed 0) and spread evenly over the climate and the building parameters in the file names:
 
-The year-2 files are both the model input (the lookbacks) and the ground truth, so ``test/`` ships with the dataset and ``buildings`` has no hidden leaderboard. This follows from storing each series once and allowing any stride. Models should read the test set only through ``load_forecast_windows`` and must not train on it.
+* **Generalization pairs** train on 48 source buildings and validate on 16 others, over their whole year, each with all three excitations. PI and RW pairs therefore have the same validation score.
+* **Forecasting pairs** train on the same 48 source buildings and on 64 targets, and validate on the last 2,688 rows (28 days) of these targets' Oct–Dec data.
+
+Without ``tuning_subset``, generalization pairs hold out ``n_holdout`` random source buildings and forecasting pairs use all targets. ``truth`` is the continuous held-out series; pass it to ``evaluate_custom`` with the same ``stride``.
+
+The test year is private
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+The year-2 files are both the model input (the lookbacks) and the ground truth, so they are not distributed with the dataset. Models read them only through ``load_forecast_windows`` or the runner, which refuses to do so unless ``--allow-test`` is given, and must not train on them.
 
 Download
 ~~~~~~~~
 
-``data/`` is not tracked in git. Download ``buildings.tar.gz`` from the `OSF page <https://osf.io/6rzhm/overview>`_, extract it with ``tar -xzvf buildings.tar.gz`` and place the ``buildings/`` directory in the top-level ``data/`` directory. The tarball is built from the authors' CSV files by ``scripts/convert_buildings.py``.
+``data/`` is not tracked in git. Once it is released, ``buildings.tar.gz`` will be on the `OSF page <https://osf.io/6rzhm/overview>`_ like the other datasets; extract it with ``tar -xzvf buildings.tar.gz`` and place the ``buildings/`` directory in the top-level ``data/`` directory.
+
+To build the dataset and the tarball from the authors' CSV files, and check the result:
+
+.. code-block:: bash
+
+   python scripts/convert_buildings.py --pi-dir PI_DIR --rw-dir RW_DIR \
+       --source-dir SRC_PI --source-dir SRC_PRBS --source-dir SRC_RAMP \
+       --out-dir data/buildings --tarball buildings.tar.gz
+   python scripts/check_buildings.py data/buildings
+
+The tarball leaves out ``test/``. ``buildings.yaml`` is generated: change the stride or the noise in ``scripts/convert_buildings.py``, not in the written file.
 
 ----
 

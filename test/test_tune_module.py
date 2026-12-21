@@ -1,10 +1,15 @@
+import contextlib
+import io
+import math
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import yaml
 
+from ctf4science import tune_module as tm
 from ctf4science.data_module import get_config
 from ctf4science.eval_module import SCORE_MIN
 from ctf4science.tune_module import ModelTuner, _build_parser
@@ -17,6 +22,7 @@ def _make_tuner(dataset_name, pair_ids, mode):
     tuner.pair_ids = pair_ids
     tuner.dataset_config = get_config(dataset_name)
     tuner.tuning_metric = tuner.dataset_config.get("tuning_metric")
+    tuner.drain = False
     tuner.mode = ModelTuner._resolve_mode(mode, tuner.dataset_config)
     return tuner
 
@@ -166,6 +172,113 @@ class TestTuneModule(unittest.TestCase):
             score = tuner._objective({})[tuner.metric]
         self.assertFalse(results_path.exists())
         return score, tuner.failure_score
+
+    def test_objective_marks_failure(self):
+        """Failed trials are marked, so that a run in which every trial failed can be recognised."""
+        tuner = _make_tuner("errors", [1, 2], None)
+        tuner.metric, tuner.failure_score, tuner.blank_config = "score", 200.0, {"model": {}}
+        tuner._generate_config = lambda config, template, name: "unused"
+
+        def broken(config_path):
+            raise RuntimeError("diverged")
+
+        tuner._run_opt_main = broken
+        with patch("ctf4science.tune_module.tune.get_context"), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(tuner._objective({}), {"score": 200.0, "trial_failed": True})
+
+    def test_drain(self):
+        """With drain, a trial that would not fit before the deadline is skipped; others record their duration."""
+        tuner = _make_tuner("errors", [1, 2], None)
+        tuner.metric, tuner.drain = "score", True
+        tuner.output_dir = self.top_dir / "drain"
+        with patch.dict("os.environ", {"SLURM_JOB_END_TIME": str(time.time() + 1000 + tm.SAVE_RESERVE_S)}):
+            self.assertAlmostEqual(tuner._start_drain(3600), 1000, delta=2)  # the job ends before the budget does
+            self.assertAlmostEqual(tuner._start_drain(500), 500, delta=1)
+        calls = []
+        tuner._run_trial = lambda config: calls.append(config) or {"score": 1.0}
+        context = MagicMock()
+        context.get_trial_id.return_value = "t0"
+        with patch("ctf4science.tune_module.tune.get_context", return_value=context):
+            self.assertEqual(tuner._objective({}), {"score": 1.0})  # the first trial always starts
+            times = tuner.output_dir / "trial_seconds.txt"
+            self.assertEqual(len(times.read_text().split()), 1)
+            self.assertEqual(list((tuner.output_dir / "running").iterdir()), [])
+            times.write_text("100\n450\n")  # 1.2 x 450 s does not fit in 500 s
+            result = tuner._objective({})
+        self.assertTrue(math.isnan(result["score"]) and result["trial_skipped"])
+        self.assertEqual(len(calls), 1)
+        stopper = tm._DrainStopper()
+        stopper("t0", {"score": 1.0})
+        self.assertFalse(stopper.stop_all())
+        stopper("t1", result)
+        self.assertTrue(stopper.stop_all())
+
+    # Slurm resources, grids, empty spaces
+
+    def test_slurm_allocation(self):
+        """Ray gets the job's CPUs, GPUs and memory, and nothing changes outside of Slurm."""
+        tuner = _make_tuner("errors", [1, 2], None)
+        tuner.cpus_per_trial = 2
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(tm._slurm_allocation())
+            self.assertEqual(tuner._slurm_ray_kwargs(), {})
+        env = {
+            "SLURM_JOB_ID": "7",
+            "SLURM_CPUS_PER_TASK": "6",
+            "SLURM_CPUS_ON_NODE": "8",
+            "SLURM_MEM_PER_NODE": "10240",
+            "SLURM_GPUS_ON_NODE": "1",
+            "TMPDIR": "/scratch/x",
+        }
+        with patch.dict("os.environ", env, clear=True):
+            kwargs = tuner._slurm_ray_kwargs()
+        self.assertEqual((kwargs["num_cpus"], kwargs["num_gpus"], kwargs["address"]), (6, 1, "local"))
+        self.assertEqual(kwargs["object_store_memory"], int(0.3 * 10 * 1024**3))
+        self.assertEqual(kwargs["_temp_dir"], "/scratch/x/ray7")
+        self.assertEqual(kwargs["runtime_env"]["env_vars"]["OMP_NUM_THREADS"], "2")
+        with patch.dict("os.environ", {"SLURM_JOB_ID": "7", "SLURM_CPUS_ON_NODE": "3"}, clear=True):
+            self.assertEqual(tm._slurm_allocation(), {"cpus": 3, "gpus": 0, "memory": 0})
+
+    def test_get_resources(self):
+        """The split without --cpus-per-trial is unchanged; an explicit share is used as given."""
+        tuner = _make_tuner("errors", [1, 2], None)
+        for total, cpus, gpus, expected in (
+            ({"CPU": 10}, None, 0, {"cpu": 2, "gpu": 0}),
+            ({"CPU": 10, "GPU": 2}, None, 0, {"cpu": 8, "gpu": 2}),
+            ({"CPU": 10, "GPU": 2}, None, 1, {"cpu": 4, "gpu": 1}),
+            ({"CPU": 10, "GPU": 1}, 5, 0.5, {"cpu": 5, "gpu": 0.5}),
+            ({"CPU": 4}, 8, 0, {"cpu": 4, "gpu": 0}),
+        ):
+            tuner.cpus_per_trial, tuner.gpus_per_trial = cpus, gpus
+            with (
+                self.subTest(total=total, cpus=cpus),
+                patch("ctf4science.tune_module.ray.cluster_resources", return_value=total),
+                patch("builtins.print"),
+            ):
+                self.assertEqual(tuner._get_resources(), expected)
+
+    def test_exhaustive_grid(self):
+        space = {"a": {"type": "choice", "choices": [1, 2]}, "b": {"type": "grid_search", "grid": [3, 4, 5]}}
+        grid = ModelTuner._to_grid(space)
+        self.assertEqual({k: v["grid"] for k, v in grid.items()}, {"a": [1, 2], "b": [3, 4, 5]})
+        self.assertEqual({v["type"] for v in grid.values()}, {"grid_search"})
+        with self.assertRaisesRegex(ValueError, "discrete"):
+            ModelTuner._to_grid(space | {"c": {"type": "uniform", "lower_bound": 0, "upper_bound": 1}})
+        with self.assertRaisesRegex(ValueError, "no hyperparameters"):
+            ModelTuner._to_grid({})
+
+    def test_config_without_hyperparameters(self):
+        """A missing or empty hyperparameters section is accepted (single trial)."""
+        for section in ({}, {"hyperparameters": None}, {"hyperparameters": {}}):
+            config_path = self.top_dir / "empty.yaml"
+            config_path.write_text(yaml.dump({"dataset": {"name": "errors"}, "model": {"name": "M"}, **section}))
+            with (
+                patch("ctf4science.tune_module.ray.is_initialized", return_value=True),
+                patch("ctf4science.tune_module.top_dir", self.top_dir),
+            ):
+                tuner = ModelTuner(config_path=str(config_path), run_opt_main=lambda path: None, run_id="fixed")
+            self.assertEqual(tuner.param_space, {})
+            self.assertEqual(tuner.output_dir.name, "fixed")
 
     def test_objective_missing_pair_scores_failure(self):
         """A trial whose results miss a tuned pair gets the failure score, in both modes."""

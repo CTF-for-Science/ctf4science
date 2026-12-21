@@ -1,0 +1,7 @@
+numpy
+scipy
+numba
+pyyaml
+ray[tune]
+pytest
+-e ../..

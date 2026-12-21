@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+.pytest_cache/
+scratch/
+ray_results/
+*.log
+results_*.yaml
+profile*.json

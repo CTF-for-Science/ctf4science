@@ -109,3 +109,25 @@ Each trial's score is the sum of the metrics that ``run_opt.py`` writes for the 
 A trial that fails, produces no results, or produces results that miss a tuned pair (matched on each entry's ``pair_id``) gets the worst score a real trial can reach: each counted metric at its clipped worst value (-100 when maximizing, +100 when minimizing). The number of counted metrics is every default metric of each tuned pair, or one per tuned pair when ``tuning_metric`` is set. Failed trials therefore rank last without using infinities.
 
 The ``--metric`` option (default ``score``) is unrelated to ``tuning_metric``: it is only the name under which the summed score is reported to Ray Tune.
+
+Single trials and exhaustive grids
+----------------------------------
+
+* A config whose ``hyperparameters`` section is missing or empty runs as a single trial.
+* ``model.exhaustive_grid: true`` runs every combination of an all-discrete space (``choice`` or ``grid_search``) exactly once and ignores ``n_trials``.
+
+If every trial fails, the tuner reports no best config and ``optimize_parameters.py`` exits with status 1.
+
+Tuning in a Slurm job
+---------------------
+
+Inside a Slurm job, Ray gets the CPUs, GPUs and memory of the job rather than of the whole node, and keeps its temporary files in ``$TMPDIR``. These options make a tuning job safe to interrupt:
+
+``--drain``
+   Starts no trial that would not finish within ``--time-budget-hours`` or before the end of the job, judged by the longest trial so far, and lets running trials finish. Five minutes of the job stay free for saving results. A trial that is still running then is stopped, so one trial must fit in the job.
+``--run-id ID``
+   Names the output directory. A job that is requeued with the same ID keeps its finished trials and continues.
+``--cpus-per-trial N``, ``--gpus-per-trial G``
+   Share of one trial, which also sets how many run at once. ``G`` may be a fraction.
+``--best-config-path FILE``
+   Also writes the best config, with its score and trial ID, to a fixed place.

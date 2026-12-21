@@ -4,6 +4,9 @@ Data Module for CTF models, provides loading and configuration utilities for CTF
 This module handles train/test pairs, timestep generation for training and evaluation, validation splits, and dataset metadata used by models and the evaluation pipeline.
 """
 
+import hashlib
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -888,6 +891,14 @@ NOISY_WEATHER_SUFFIX = "_noisy_weather"
 BUILDING_IDS_FILE = "building_ids.txt"
 BUILDING_IDS_HEADER = ("set", "column", "building_id")
 
+# Name of the file in the dataset directory that holds the fixed tuning subset (see `load_tuning_subset`)
+TUNING_SUBSET_FILE = "tuning_subset.yaml"
+TUNING_SUBSET_KEYS = ("source_train_ids", "source_validation_ids", "target_ids")
+
+# If this environment variable names a directory (e.g. on a node-local disk), column subsets of large
+# data files are cached there, so repeated tuning trials do not read the full file every time
+CACHE_DIR_ENV = "CTF4SCIENCE_CACHE_DIR"
+
 
 def _window_starts(n_rows: int, lookback: int, horizon: int, stride: int) -> np.ndarray:
     r"""Return the first row of every forecast window that fits in a series of `n_rows` rows.
@@ -1020,12 +1031,11 @@ def is_windowed_pair(dataset_name: str, pair_id: int) -> bool:
     return "horizon" in _get_pair(get_config(dataset_name), dataset_name, pair_id)
 
 
-def get_window_params(dataset_name: str, pair_id: int) -> dict[str, int]:
+def get_window_params(dataset_name: str, pair_id: int, stride: int | None = None) -> dict[str, int]:
     r"""Return the forecast window parameters of a windowed pair.
 
-    The ``lookback`` comes from ``evaluation_params``; the ``stride`` comes
-    from the pair's own ``stride`` key if it has one, otherwise from
-    ``evaluation_params``; the ``horizon`` comes from the pair.
+    The ``lookback`` and ``stride`` come from ``evaluation_params``, so all
+    pairs of a dataset share one stride; the ``horizon`` comes from the pair.
 
     Parameters
     ----------
@@ -1033,6 +1043,8 @@ def get_window_params(dataset_name: str, pair_id: int) -> dict[str, int]:
         Name of the dataset (e.g. ``'buildings'``).
     pair_id : int
         ID of the train-test pair. The pair must define ``horizon``.
+    stride : int, optional
+        Replaces the dataset's stride (e.g. a coarser one for tuning).
 
     Returns
     -------
@@ -1042,19 +1054,24 @@ def get_window_params(dataset_name: str, pair_id: int) -> dict[str, int]:
     Raises
     ------
     ValueError
-        If `pair_id` does not exist or the pair has no ``horizon``.
+        If `pair_id` does not exist, the pair has no ``horizon``, or it sets
+        its own ``stride``.
     """
     config = get_config(dataset_name)
-    return _window_params(config, _get_windowed_pair(config, dataset_name, pair_id))
+    return _window_params(config, _get_windowed_pair(config, dataset_name, pair_id), stride)
 
 
-def _window_params(config: dict[str, Any], pair: dict[str, Any]) -> dict[str, int]:
-    r"""Resolve lookback, horizon and stride (with the per-pair stride override) for a pair."""
+def _window_params(config: dict[str, Any], pair: dict[str, Any], stride: int | None = None) -> dict[str, int]:
+    r"""Resolve lookback, horizon and stride for a pair; `stride` replaces the dataset's stride if given."""
+    if "stride" in pair:
+        raise ValueError(
+            f"pair_id {pair['id']} sets its own stride; set evaluation_params.stride for all pairs instead"
+        )
     evaluation_params = config["evaluation_params"]
     return {
         "lookback": evaluation_params["lookback"],
         "horizon": pair["horizon"],
-        "stride": pair.get("stride", evaluation_params["stride"]),
+        "stride": evaluation_params["stride"] if stride is None else stride,
     }
 
 
@@ -1095,9 +1112,10 @@ def _window_inputs(
     dataset_name: str,
     series: np.ndarray,
     noisy_weather: np.ndarray | None,
+    stride: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     r"""Cut the lookback windows and (if the pair uses them) covariate windows from a continuous series."""
-    params = _window_params(config, pair)
+    params = _window_params(config, pair, stride)
     lookback = _forecast_windows(series, params["lookback"], params["horizon"], params["stride"], "lookback")
     mode = _covariate_mode(pair, dataset_name)
     if mode == "none":
@@ -1108,12 +1126,29 @@ def _window_inputs(
     return lookback, covariates
 
 
-def load_forecast_windows(dataset_name: str, pair_id: int) -> tuple[np.ndarray, np.ndarray | None]:
+def _load_test_series(
+    config: dict[str, Any], pair: dict[str, Any], dataset_name: str
+) -> tuple[np.ndarray, np.ndarray | None]:
+    r"""Load a windowed pair's continuous test series and, for noisy covariates, its noisy weather (else None)."""
+    noisy_weather = None
+    if _covariate_mode(pair, dataset_name) == "noisy":
+        if "noisy_weather" not in pair:
+            raise ValueError(
+                f"Provided pair_id {pair['id']} in {dataset_name} config has noisy covariates but no "
+                f"'noisy_weather' file"
+            )
+        noisy_weather = _load_data_file(top_dir / "data" / dataset_name / "test" / pair["noisy_weather"])
+    return _load_test_data(dataset_name, pair["id"]), noisy_weather
+
+
+def load_forecast_windows(
+    dataset_name: str, pair_id: int, stride: int | None = None
+) -> tuple[np.ndarray, np.ndarray | None]:
     r"""Load the test-set forecast windows a model predicts from, for a windowed pair.
 
     Cuts the pair's continuous test series ``(T, buildings, channels)`` into
-    windows with the dataset's ``lookback``, the pair's ``horizon`` and the
-    pair's ``stride`` (or the dataset default). Window ``i`` has lookback rows
+    windows with the dataset's ``lookback`` and ``stride`` and the pair's
+    ``horizon``. Window ``i`` has lookback rows
     ``[i * stride, i * stride + lookback)``; the forecast covers the next
     ``horizon`` rows. Models never cut windows themselves, so every model is
     scored on the same windows by `ctf4science.eval_module.evaluate`.
@@ -1130,6 +1165,10 @@ def load_forecast_windows(dataset_name: str, pair_id: int) -> tuple[np.ndarray, 
         Name of the dataset (e.g. ``'buildings'``).
     pair_id : int
         ID of the train-test pair. The pair must define ``horizon``.
+    stride : int, optional
+        Replaces the dataset's stride. Forecasts cut with another stride can
+        only be scored with `ctf4science.eval_module.evaluate_custom` and the
+        same `stride`.
 
     Returns
     -------
@@ -1158,16 +1197,8 @@ def load_forecast_windows(dataset_name: str, pair_id: int) -> tuple[np.ndarray, 
     config = get_config(dataset_name)
     pair = _get_windowed_pair(config, dataset_name, pair_id)
 
-    series = _load_test_data(dataset_name, pair_id)
-    noisy_weather = None
-    if _covariate_mode(pair, dataset_name) == "noisy":
-        if "noisy_weather" not in pair:
-            raise ValueError(
-                f"Provided pair_id {pair_id} in {dataset_name} config has noisy covariates but no 'noisy_weather' file"
-            )
-        noisy_weather = _load_data_file(top_dir / "data" / dataset_name / "test" / pair["noisy_weather"])
-
-    return _window_inputs(config, pair, dataset_name, series, noisy_weather)
+    series, noisy_weather = _load_test_series(config, pair, dataset_name)
+    return _window_inputs(config, pair, dataset_name, series, noisy_weather, stride)
 
 
 def load_building_ids(dataset_name: str) -> dict[str, list[str]]:
@@ -1234,8 +1265,195 @@ def _noisy_weather_name(file_name: str) -> str:
     return f"{path.stem}{NOISY_WEATHER_SUFFIX}{path.suffix}"
 
 
+def load_tuning_subset(dataset_name: str) -> dict[str, list[str]]:
+    r"""Load the fixed tuning subset of a windowed dataset from ``tuning_subset.yaml``.
+
+    Parameters
+    ----------
+    dataset_name : str
+        Name of the dataset (e.g. ``'buildings'``).
+
+    Returns
+    -------
+    dict
+        Building IDs under ``source_train_ids`` and ``source_validation_ids``
+        (generalization pairs) and ``target_ids`` (forecasting pairs).
+
+    Raises
+    ------
+    FileNotFoundError
+        If the dataset has no ``tuning_subset.yaml``.
+    ValueError
+        If a list is missing or empty, repeats an ID, or a source building is
+        in both the training and the validation list.
+    """
+    file_path = top_dir / "data" / dataset_name / TUNING_SUBSET_FILE
+    if not file_path.exists():
+        raise FileNotFoundError(f"Tuning subset file not found: {file_path}")
+    with open(file_path, "r") as f:
+        content = yaml.safe_load(f) or {}
+    subset = {}
+    for key in TUNING_SUBSET_KEYS:
+        ids = content.get(key)
+        if not ids or len(set(ids)) != len(ids):
+            raise ValueError(f"{file_path}: {key} must be a non-empty list of distinct building IDs")
+        subset[key] = list(ids)
+    overlap = set(subset["source_train_ids"]) & set(subset["source_validation_ids"])
+    if overlap:
+        raise ValueError(f"{file_path}: buildings in both training and validation: {sorted(overlap)[:5]}")
+    return subset
+
+
+def _columns_of_ids(ids: list[str], wanted: list[str], set_name: str) -> list[int]:
+    r"""Return the columns whose building ID is in `wanted`, in column order; every wanted ID must exist."""
+    missing = set(wanted) - set(ids)
+    if missing:
+        raise ValueError(f"Tuning subset lists buildings that are not in set {set_name!r}: {sorted(missing)[:5]}")
+    chosen = set(wanted)
+    return [i for i, building_id in enumerate(ids) if building_id in chosen]
+
+
+def _load_columns(file_path: Path, columns: list[int]) -> np.ndarray:
+    r"""Load the given columns (axis 1) of a data file, through the cache of `CACHE_DIR_ENV` if it is set."""
+    cache_dir = os.environ.get(CACHE_DIR_ENV)
+    if not cache_dir:
+        return _load_data_file(file_path)[:, columns]
+    stat = file_path.stat()
+    key = repr((str(file_path.resolve()), stat.st_size, stat.st_mtime_ns, list(columns)))
+    cached = Path(cache_dir) / f"{file_path.stem}_{hashlib.sha256(key.encode()).hexdigest()[:16]}.npy"
+    if cached.exists():
+        return np.load(cached)
+    array = _load_data_file(file_path)[:, columns]
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    # Write to a temporary name and rename, so that a parallel trial never reads a partial file
+    with tempfile.NamedTemporaryFile(dir=cached.parent, suffix=".tmp", delete=False) as f:
+        np.save(f, array)
+    os.replace(f.name, cached)
+    return array
+
+
+def _set_ids(dataset_name: str, file_name: str) -> tuple[str, list[str]]:
+    r"""Return the set name of a train file in ``building_ids.txt`` and the building ID of each column."""
+    stem = Path(file_name).stem
+    building_ids = load_building_ids(dataset_name)
+    # "sources" names its set directly; "targets_PI_octdec" belongs to the set "targets_PI"
+    set_name = stem if stem in building_ids else stem.rsplit("_", 1)[0]
+    if set_name not in building_ids:
+        raise ValueError(f"No rows for set {stem!r} in {BUILDING_IDS_FILE} of {dataset_name}")
+    return set_name, building_ids[set_name]
+
+
+def _load_validation_series(
+    config: dict[str, Any],
+    pair: dict[str, Any],
+    dataset_name: str,
+    n_holdout: int | None,
+    n_val_rows: int,
+    seed: int,
+    tuning_subset: bool,
+) -> dict[str, Any]:
+    r"""Load the training data and the continuous validation series of a windowed pair.
+
+    Does the work of `load_validation_forecast_windows` up to the cutting of
+    windows. Returns a dict with ``train_data`` (list of arrays), ``truth``,
+    ``noisy_weather`` (or None), ``file`` (the train file `truth` comes
+    from), ``first_row`` (row of that file at which `truth` starts) and
+    ``columns`` (columns of that file in `truth`).
+    """
+    if tuning_subset:
+        if n_holdout is not None:
+            raise ValueError("Give either n_holdout or tuning_subset=True, not both")
+    elif n_holdout is None:
+        n_holdout = 0  # rejected below for generalization pairs, ignored by forecasting pairs
+    for name, value in (("n_holdout", n_holdout), ("n_val_rows", n_val_rows)):
+        if value is None:
+            continue
+        if not isinstance(value, (int, np.integer)) or isinstance(value, bool):
+            # ValueError, as for the other bad window and split parameters
+            raise ValueError(f"{name} must be an integer, got {value!r} ({type(value).__name__})")  # noqa: TRY004
+    train_names = pair.get("train", [])
+    if len(train_names) not in (1, 2):
+        raise ValueError(
+            f"Provided pair_id {pair['id']} in {dataset_name} config must have one train file (generalization) "
+            f"or two (forecasting), got {len(train_names)}"
+        )
+    train_dir = top_dir / "data" / dataset_name / "train"
+    noisy = _covariate_mode(pair, dataset_name) == "noisy"
+    subset = load_tuning_subset(dataset_name) if tuning_subset else None
+    source_path = train_dir / train_names[0]
+    noisy_weather = None
+
+    if len(train_names) == 1:
+        # Generalization: hold out whole source buildings (all their variants) by building ID
+        set_name, ids = _set_ids(dataset_name, train_names[0])
+        if subset is not None:
+            train_cols = _columns_of_ids(ids, subset["source_train_ids"], set_name)
+            val_cols = _columns_of_ids(ids, subset["source_validation_ids"], set_name)
+            train_data = [_load_columns(source_path, train_cols)]
+            truth = _load_columns(source_path, val_cols)
+        else:
+            sources = _load_data_file(source_path)
+            if len(ids) != sources.shape[1]:
+                raise ValueError(
+                    f"{BUILDING_IDS_FILE} lists {len(ids)} IDs for {set_name}, but {train_names[0]} has "
+                    f"{sources.shape[1]} buildings"
+                )
+            unique_ids = list(dict.fromkeys(ids))
+            assert n_holdout is not None
+            if not 1 <= n_holdout < len(unique_ids):
+                raise ValueError(
+                    f"n_holdout must be at least 1 and below the {len(unique_ids)} source building IDs, got {n_holdout}"
+                )
+            shuffled = np.random.default_rng(seed).permutation(len(unique_ids))
+            held_out = {unique_ids[i] for i in shuffled[:n_holdout]}
+            val_cols = [i for i, building_id in enumerate(ids) if building_id in held_out]
+            train_cols = [i for i, building_id in enumerate(ids) if building_id not in held_out]
+            train_data = [sources[:, train_cols]]
+            truth = sources[:, val_cols]
+        file_name, first_row = train_names[0], 0
+        if noisy:
+            noisy_weather = _load_columns(train_dir / _noisy_weather_name(file_name), val_cols)
+    else:
+        # Forecasting: split the target data in time; the validation buildings never leave the sources' training set
+        file_name = train_names[1]
+        target_path = train_dir / file_name
+        if subset is not None:
+            source_set, source_ids = _set_ids(dataset_name, train_names[0])
+            sources = _load_columns(source_path, _columns_of_ids(source_ids, subset["source_train_ids"], source_set))
+            target_set, target_ids = _set_ids(dataset_name, file_name)
+            val_cols = _columns_of_ids(target_ids, subset["target_ids"], target_set)
+            targets = _load_columns(target_path, val_cols)
+        else:
+            sources = _load_data_file(source_path)
+            targets = _load_data_file(target_path)
+            val_cols = list(range(targets.shape[1]))
+        n_rows = targets.shape[0]
+        if not 1 <= n_val_rows < n_rows:
+            raise ValueError(f"n_val_rows must be in [1, {n_rows - 1}], got {n_val_rows}")
+        first_row = n_rows - n_val_rows
+        train_data = [sources, targets[:first_row]]
+        truth = targets[first_row:]
+        if noisy:
+            noisy_weather = _load_columns(train_dir / _noisy_weather_name(file_name), val_cols)[first_row:]
+
+    return {
+        "train_data": train_data,
+        "truth": truth,
+        "noisy_weather": noisy_weather,
+        "file": file_name,
+        "first_row": first_row,
+        "columns": val_cols,
+    }
+
+
 def load_validation_forecast_windows(
-    dataset_name: str, pair_id: int, n_holdout: int, n_val_rows: int = 2688, seed: int = 0
+    dataset_name: str,
+    pair_id: int,
+    n_holdout: int | None = None,
+    n_val_rows: int = 2688,
+    seed: int = 0,
+    tuning_subset: bool = False,
+    stride: int | None = None,
 ) -> tuple[list[np.ndarray], np.ndarray, np.ndarray | None, np.ndarray]:
     r"""Split a windowed pair's training data into a training set and validation windows.
 
@@ -1255,6 +1473,13 @@ def load_validation_forecast_windows(
       are the validation series for all target buildings. `n_holdout` is
       ignored.
 
+    With ``tuning_subset=True`` the buildings come from the dataset's fixed
+    ``tuning_subset.yaml`` instead (see `load_tuning_subset`): generalization
+    pairs train on ``source_train_ids`` and validate on
+    ``source_validation_ids``; forecasting pairs train on the sources
+    ``source_train_ids`` and keep only the targets ``target_ids``, split in
+    time as above.
+
     The validation series is windowed exactly as the test series is by
     `load_forecast_windows`. For pairs with ``covariates: noisy`` the weather
     covariates come from the train file's noisy-weather file
@@ -1272,13 +1497,19 @@ def load_validation_forecast_windows(
         Name of the dataset (e.g. ``'buildings'``).
     pair_id : int
         ID of the train-test pair. The pair must define ``horizon``.
-    n_holdout : int
-        Number of source building IDs to hold out (generalization pairs).
+    n_holdout : int, optional
+        Number of source building IDs to hold out (required for
+        generalization pairs without `tuning_subset`).
     n_val_rows : int, optional
         Number of trailing target rows to hold out (forecasting pairs).
         Default is 2688 (28 days of 15-minute steps).
     seed : int, optional
         Seed of the building shuffle (generalization pairs). Default is 0.
+    tuning_subset : bool, optional
+        Use the fixed buildings of ``tuning_subset.yaml``. Default is ``False``.
+    stride : int, optional
+        Replaces the dataset's stride. Pass the same value to
+        `ctf4science.eval_module.evaluate_custom`.
 
     Returns
     -------
@@ -1305,68 +1536,15 @@ def load_validation_forecast_windows(
     FileNotFoundError
         If a data file or ``building_ids.txt`` is missing.
     """
-    for name, value in (("n_holdout", n_holdout), ("n_val_rows", n_val_rows)):
-        if not isinstance(value, (int, np.integer)) or isinstance(value, bool):
-            # ValueError, as for the other bad window and split parameters
-            raise ValueError(f"{name} must be an integer, got {value!r} ({type(value).__name__})")  # noqa: TRY004
     config = get_config(dataset_name)
     pair = _get_windowed_pair(config, dataset_name, pair_id)
-    train_names = pair.get("train", [])
-    if len(train_names) not in (1, 2):
-        raise ValueError(
-            f"Provided pair_id {pair_id} in {dataset_name} config must have one train file (generalization) "
-            f"or two (forecasting), got {len(train_names)}"
-        )
-    train_dir = top_dir / "data" / dataset_name / "train"
-    noisy = _covariate_mode(pair, dataset_name) == "noisy"
-    params = _window_params(config, pair)
-
-    sources = _load_data_file(train_dir / train_names[0])
-
-    if len(train_names) == 1:
-        # Generalization: hold out whole source buildings (all their variants) by building ID
-        set_name = Path(train_names[0]).stem
-        ids = load_building_ids(dataset_name).get(set_name)
-        if ids is None:
-            raise ValueError(f"No rows for set {set_name!r} in {BUILDING_IDS_FILE} of {dataset_name}")
-        if len(ids) != sources.shape[1]:
-            raise ValueError(
-                f"{BUILDING_IDS_FILE} lists {len(ids)} IDs for {set_name}, but {train_names[0]} has "
-                f"{sources.shape[1]} buildings"
-            )
-        unique_ids = list(dict.fromkeys(ids))
-        if not 1 <= n_holdout < len(unique_ids):
-            raise ValueError(
-                f"n_holdout must be at least 1 and below the {len(unique_ids)} source building IDs, got {n_holdout}"
-            )
-        shuffled = np.random.default_rng(seed).permutation(len(unique_ids))
-        held_out = {unique_ids[i] for i in shuffled[:n_holdout]}
-        val_cols = [i for i, building_id in enumerate(ids) if building_id in held_out]
-        train_cols = [i for i, building_id in enumerate(ids) if building_id not in held_out]
-
-        train_data = [sources[:, train_cols]]
-        truth = sources[:, val_cols]
-        noisy_weather = None
-        if noisy:
-            noisy_weather = _load_data_file(train_dir / _noisy_weather_name(train_names[0]))[:, val_cols]
-    else:
-        # Forecasting: keep all sources, split the target data in time
-        targets = _load_data_file(train_dir / train_names[1])
-        n_rows = targets.shape[0]
-        if not 1 <= n_val_rows < n_rows:
-            raise ValueError(f"n_val_rows must be in [1, {n_rows - 1}], got {n_val_rows}")
-        split = n_rows - n_val_rows
-        train_data = [sources, targets[:split]]
-        truth = targets[split:]
-        noisy_weather = None
-        if noisy:
-            noisy_weather = _load_data_file(train_dir / _noisy_weather_name(train_names[1]))[split:]
-
+    split = _load_validation_series(config, pair, dataset_name, n_holdout, n_val_rows, seed, tuning_subset)
+    truth = split["truth"]
+    params = _window_params(config, pair, stride)
     if len(_window_starts(truth.shape[0], params["lookback"], params["horizon"], params["stride"])) == 0:
         raise ValueError(
             f"Validation series of {truth.shape[0]} rows is shorter than lookback + horizon "
             f"({params['lookback']} + {params['horizon']})"
         )
-
-    lookback, covariates = _window_inputs(config, pair, dataset_name, truth, noisy_weather)
-    return train_data, lookback, covariates, truth
+    lookback, covariates = _window_inputs(config, pair, dataset_name, truth, split["noisy_weather"], stride)
+    return split["train_data"], lookback, covariates, truth

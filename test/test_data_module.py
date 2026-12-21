@@ -29,6 +29,7 @@ from ctf4science.data_module import (
     load_dataset,
     load_forecast_windows,
     load_validation_dataset,
+    load_tuning_subset,
     load_validation_forecast_windows,
     parse_pair_ids,
 )
@@ -1498,14 +1499,15 @@ class TestForecastWindows(unittest.TestCase):
                 "covariate_channels": [0, 1, 2, 5],
             },
             "pairs": [
-                pair(1, gen, 1, stride=1),
+                pair(1, gen, 1),
                 pair(3, gen, 4, covariates="exact"),
                 pair(5, gen, 4, **noisy),
-                pair(7, fct, 1, stride=1),
+                pair(7, fct, 1),
                 pair(9, fct, 4, covariates="exact"),
                 pair(11, fct, 4, **noisy),
                 pair(20, gen, 4, covariates="noisy"),  # noisy without a noisy_weather file
                 pair(21, gen, 4, covariates="sometimes"),  # unknown covariates setting
+                pair(23, gen, 1, stride=1),  # pairs may not set their own stride
                 pair(22, ["sources.npz", "targets_PI_octdec.npz", "sources.npz"], 4),  # too many train files
                 {"id": 30, "train": gen, "test": "targets_PI_year2.npz", "metrics": ["short_time"]},  # no horizon
             ],
@@ -1513,6 +1515,13 @@ class TestForecastWindows(unittest.TestCase):
         }
         with open(root / "bld.yaml", "w") as f:
             yaml.dump(cls.config, f)
+        cls.subset = {
+            "source_train_ids": ["src_4", "src_0"],
+            "source_validation_ids": ["src_2"],
+            "target_ids": ["tgt_2", "tgt_0"],
+        }
+        with open(root / "tuning_subset.yaml", "w") as f:
+            yaml.dump(cls.subset, f)
 
     @classmethod
     def tearDownClass(cls):
@@ -1588,13 +1597,16 @@ class TestForecastWindows(unittest.TestCase):
 
     # Forecast loaders
 
-    def test_get_window_params_stride_override(self):
-        """A pair's own stride overrides the dataset default."""
-        self.assertDictEqual(get_window_params("bld", 1), {"lookback": 4, "horizon": 1, "stride": 1})
+    def test_get_window_params(self):
+        """All pairs share the dataset's stride; only the caller can replace it."""
+        self.assertDictEqual(get_window_params("bld", 1), {"lookback": 4, "horizon": 1, "stride": 3})
         self.assertDictEqual(get_window_params("bld", 3), {"lookback": 4, "horizon": 4, "stride": 3})
+        self.assertDictEqual(get_window_params("bld", 3, stride=2), {"lookback": 4, "horizon": 4, "stride": 2})
+        with self.assertRaisesRegex(ValueError, "sets its own stride"):
+            get_window_params("bld", 23)
 
     def test_load_forecast_windows_no_covariates(self):
-        """A G1 pair returns lookback views at its own stride (1) and no covariates."""
+        """A G1 pair returns lookback views and no covariates; the stride can be replaced."""
         loaded = []
 
         def load_and_keep(*args, **kwargs):
@@ -1602,7 +1614,7 @@ class TestForecastWindows(unittest.TestCase):
             return loaded[-1]
 
         with patch("ctf4science.data_module._load_test_data", side_effect=load_and_keep):
-            lookback, covariates = load_forecast_windows("bld", 1)
+            lookback, covariates = load_forecast_windows("bld", 1, stride=1)
         self.assertIsNone(covariates)
         n_windows = self.year2_rows - self.lookback - 1 + 1
         self.assertEqual(lookback.shape, (n_windows, self.lookback, self.n_targets, 6))
@@ -1719,7 +1731,7 @@ class TestForecastWindows(unittest.TestCase):
         np.testing.assert_array_equal(covariates[0, :, :, :3], self.sources_noisy[horizon_rows][:, columns])
         np.testing.assert_array_equal(covariates[0, :, :, 3], truth[horizon_rows, :, 5])
 
-        _, lookback, covariates, _ = load_validation_forecast_windows("bld", 1, n_holdout=1)
+        _, lookback, covariates, _ = load_validation_forecast_windows("bld", 1, n_holdout=1, stride=1)
         self.assertIsNone(covariates)
         self.assertEqual(lookback.shape[0], self.source_rows - self.lookback)  # stride 1, horizon 1
 
@@ -1754,6 +1766,51 @@ class TestForecastWindows(unittest.TestCase):
         horizon_rows = slice(split + self.lookback, split + self.lookback + 4)
         np.testing.assert_array_equal(covariates[0, :, :, :3], self.octdec_noisy[horizon_rows])
         np.testing.assert_array_equal(covariates[0, :, :, 3], truth[self.lookback : self.lookback + 4, :, 5])
+
+    def test_validation_tuning_subset(self):
+        """With tuning_subset the buildings come from tuning_subset.yaml, in column order, cached or not."""
+        with tempfile.TemporaryDirectory() as cache:
+            for env in ({}, {"CTF4SCIENCE_CACHE_DIR": cache}, {"CTF4SCIENCE_CACHE_DIR": cache}):
+                with patch.dict("os.environ", env):
+                    train, lookback, covariates, truth = load_validation_forecast_windows(
+                        "bld", 5, tuning_subset=True, stride=2
+                    )
+                    np.testing.assert_array_equal(train[0], self.sources[:, [0, 4, 5, 9]])
+                    np.testing.assert_array_equal(truth, self.sources[:, [2, 7]])
+                    self.assertEqual(lookback.shape, ((self.source_rows - 8) // 2 + 1, 4, 2, 6))
+                    assert covariates is not None
+                    np.testing.assert_array_equal(covariates[0, ..., :3], self.sources_noisy[4:8][:, [2, 7]])
+
+                    train, lookback, covariates, truth = load_validation_forecast_windows(
+                        "bld", 11, n_val_rows=16, tuning_subset=True
+                    )
+                    np.testing.assert_array_equal(train[0], self.sources[:, [0, 4, 5, 9]])
+                    np.testing.assert_array_equal(train[1], self.octdec[:24][:, [0, 2]])
+                    np.testing.assert_array_equal(truth, self.octdec[24:][:, [0, 2]])
+                    assert covariates is not None
+                    np.testing.assert_array_equal(covariates[0, ..., :3], self.octdec_noisy[28:32][:, [0, 2]])
+            self.assertEqual(len(list(Path(cache).iterdir())), 5)
+        with self.assertRaisesRegex(ValueError, "not both"):
+            load_validation_forecast_windows("bld", 3, n_holdout=1, tuning_subset=True)
+
+    def test_tuning_subset_failures(self):
+        """A missing file, unknown or repeated IDs and overlapping source lists raise."""
+        with self.assertRaises(FileNotFoundError):
+            load_tuning_subset("no_such_dataset")
+        path = self.top_dir / "data" / "bld" / "tuning_subset.yaml"
+        original = path.read_text()
+        try:
+            for change, message in (
+                ({"source_validation_ids": ["src_0"]}, "both training and validation"),
+                ({"target_ids": []}, "non-empty"),
+                ({"target_ids": ["tgt_0", "tgt_0"]}, "distinct"),
+                ({"source_train_ids": ["src_99"]}, "not in set"),
+            ):
+                path.write_text(yaml.dump(self.subset | change))
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
+                    load_validation_forecast_windows("bld", 3, tuning_subset=True)
+        finally:
+            path.write_text(original)
 
     def test_validation_failures(self):
         """Bad hold-out sizes, short validation series and malformed pairs raise."""

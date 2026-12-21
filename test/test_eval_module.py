@@ -21,6 +21,8 @@ from ctf4science.eval_module import (
     mae,
     mase,
     mase_scale,
+    scores_from_error_sums,
+    windowed_error_sums,
     reconstruction,
     rmse,
     save_results,
@@ -689,13 +691,12 @@ class TestWindowedMetrics(unittest.TestCase):
                 "covariate_channels": [0, 1, 2, 5],
             },
             "pairs": [
-                # G1-like: one-step forecast from every step (stride override)
+                # G1-like: one-step forecast
                 {
                     "id": 1,
                     "train": ["x.npz"],
                     "test": "truth.npz",
                     "horizon": 1,
-                    "stride": 1,
                     "metrics": ["mae", "rmse", "mase"],
                 },
                 # G2-like: 96-step forecast at the default stride
@@ -731,36 +732,57 @@ class TestWindowedMetrics(unittest.TestCase):
         prediction = truth + self.offsets
         self.assertAlmostEqual(mae(truth, prediction), 3.0)
         self.assertAlmostEqual(rmse(truth, prediction), np.sqrt(35 / 3))
-        np.testing.assert_allclose(mase_scale(self.truth[:, :, 4], 1), [1.0, 2.0, 0.0])
-        np.testing.assert_allclose(mase_scale(self.truth[:, :, 4], 96), [96.0, 192.0, 0.0])
+        # Persistence is off by 1..96 (building 0) and 2..192 (building 1) over the horizon
+        last = self.truth[[1, 97, 193], :, 4]
+        np.testing.assert_allclose(mase_scale(self._truth_windows(96, 96), last), [48.5, 97.0, 0.0])
         # Building 2 has scale 0 and is left out of the mean
         self.assertAlmostEqual(mase(truth, prediction, np.array([1.0, 2.0, 0.0])), (1 / 1 + 3 / 2) / 2)
         with self.assertRaises(ValueError):
             mase(truth, prediction, np.zeros(3))
-        with self.assertRaises(ValueError):
-            mase_scale(np.zeros((5, 3)), 5)
 
-    def test_evaluate_custom_lag_1(self):
-        """Horizon-1 pair: MASE uses the lag-1 naive scale from the continuous truth."""
+    def test_persistence_mase_is_one(self):
+        """Repeating the last lookback value has a MASE of exactly 1, for any horizon and stride."""
+        for pair_id, horizon in ((1, 1), (2, 96)):
+            for stride in (1, 7, 96):
+                starts = np.arange(0, self.truth.shape[0] - self.lookback - horizon + 1, stride)
+                last = self.truth[starts + self.lookback - 1, :, 4]
+                prediction = np.repeat(last[:, None], horizon, axis=1)
+                scores = evaluate_custom("bld_eval", pair_id, self.truth, prediction, stride=stride)
+                self.assertEqual(scores["mase"], 1.0)
+
+    def test_error_sums(self):
+        """Sums of separate batches add up to the scores of all windows."""
+        truth = self._truth_windows(96, 1)
+        prediction = truth + self.offsets
+        last = self.truth[1 : 1 + len(truth), :, 4]
+        parts = [windowed_error_sums(truth[s], prediction[s], last[s]) for s in (slice(0, 50), slice(50, None))]
+        sums = {k: parts[0][k] + parts[1][k] for k in parts[0]}
+        scores = scores_from_error_sums(sums, ["mae", "rmse", "mase"])
+        expected = evaluate_custom("bld_eval", 2, self.truth, prediction, stride=1)
+        for metric, value in expected.items():
+            self.assertAlmostEqual(scores[metric], value, places=10)
+
+    def test_evaluate_custom_horizon_1(self):
+        """Horizon-1 pair: persistence is off by one step; the stride can be overridden."""
         prediction = self._offset_prediction(1, 1)
         self.assertEqual(prediction.shape, (self.truth.shape[0] - self.lookback, 1, 3))
-        res = evaluate_custom("bld_eval", 1, self.truth, prediction)
+        res = evaluate_custom("bld_eval", 1, self.truth, prediction, stride=1)
         self.assertAlmostEqual(res["mae"], 3.0, places=5)
         self.assertAlmostEqual(res["rmse"], np.sqrt(35 / 3), places=5)
         self.assertAlmostEqual(res["mase"], (1 / 1 + 3 / 2) / 2, places=5)
 
-    def test_evaluate_custom_lag_96(self):
-        """Horizon-96 pair: MASE uses the lag-96 naive scale; windows use the default stride."""
+    def test_evaluate_custom_horizon_96(self):
+        """Horizon-96 pair: MASE is scaled by persistence over the horizon; windows use the default stride."""
         prediction = self._offset_prediction(96, 96)
         self.assertEqual(prediction.shape, (3, 96, 3))
         res = evaluate_custom("bld_eval", 2, self.truth, prediction)
         self.assertAlmostEqual(res["mae"], 3.0, places=5)
         self.assertAlmostEqual(res["rmse"], np.sqrt(35 / 3), places=5)
-        self.assertAlmostEqual(res["mase"], (1 / 96 + 3 / 192) / 2, places=7)
+        self.assertAlmostEqual(res["mase"], (1 / 48.5 + 3 / 97) / 2, places=7)
 
     def test_evaluate_matches_evaluate_custom(self):
         """evaluate (truth loaded from test/) and evaluate_custom score the same data identically."""
-        for pair_id, horizon, stride in ((1, 1, 1), (2, 96, 96)):
+        for pair_id, horizon, stride in ((1, 1, 96), (2, 96, 96)):
             prediction = self._offset_prediction(horizon, stride)
             self.assertEqual(
                 evaluate("bld_eval", pair_id, prediction), evaluate_custom("bld_eval", pair_id, self.truth, prediction)
