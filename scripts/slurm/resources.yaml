@@ -1,0 +1,105 @@
+# Slurm resources of each model. Every value can be overridden on the command line of submit.py.
+# Later entries win: defaults, defaults.<mode>, models.<model>, models.<model>.<mode>, command line.
+# Quote times: YAML reads 4:00:00 without quotes as a number.
+#
+# GPU jobs: gpu-rtx6k has 5 CPUs and 47 GB per GPU (24 GB of GPU memory), so ask for at most that.
+
+defaults:
+  account: amath
+  exclude: g3026  # nodes to avoid; reads /mmfs1 very slowly (21 Dec 2026)
+  gpus: 0  # passed to sbatch --gpus, so "l40s:1" also works; 0 requests none
+  max_parallel: 8  # array tasks running at once
+  tune:
+    time: "4:00:00"  # 4 h is the limit for tuning
+    reserve_minutes: 15  # the tuner's time budget is the walltime minus this
+    data_cache: false  # true: trials share a copy of the 950 MB source file in $TMPDIR
+    gpus_per_trial: 1  # ignored without GPUs; 0.5 runs two trials on one GPU
+  profile:
+    time: "0:30:00"
+  rehearse:  # full mode with --rehearse
+    time: "1:00:00"
+    shards: 2
+  merge:  # last job of the full chain, never uses a GPU
+    time: "0:20:00"
+    cpus: 1
+    mem: 16G
+
+models:
+  arx:
+    folder: models/ar_model
+    partition: ckpt-all
+    cpus: 4
+    mem: 32G
+    tune: {time: "1:00:00", cpus_per_trial: 1}  # 1 to 2 minutes per trial, mostly compilation
+    full: {time: "2:00:00", shards: 4}
+  sindyc:
+    folder: models/sindy
+    partition: ckpt-all
+    cpus: 4
+    mem: 32G
+    tune: {time: "2:00:00", cpus_per_trial: 1}  # 40 trials
+    full: {time: "2:00:00", shards: 4}
+  rc_3r2c:
+    folder: models/rc_3r2c
+    partition: ckpt-all
+    cpus: 4
+    mem: 32G
+    tune: {time: "1:00:00", cpus_per_trial: 4}
+    full: {time: "2:00:00", shards: 4}
+  lstm:
+    folder: models/generalized_lstm
+    needs_zero_shot: true  # few-shot groups fine-tune the zero-shot model of the same horizon
+    partition: gpu-rtx6k
+    gpus: 1
+    cpus: 4
+    mem: 40G
+    max_parallel: 4
+    tune: {cpus_per_trial: 4}
+    full: {time: "8:00:00", shards: 4}
+  transformer:
+    folder: models/generalized_transformer
+    needs_zero_shot: true
+    partition: gpu-rtx6k
+    gpus: 1
+    cpus: 4
+    mem: 40G
+    max_parallel: 4
+    tune: {cpus_per_trial: 4}
+    full: {time: "8:00:00", shards: 4}
+  tide:
+    folder: models/tide
+    needs_zero_shot: true
+    partition: gpu-rtx6k
+    gpus: 1
+    cpus: 4
+    mem: 40G
+    max_parallel: 4
+    tune: {cpus_per_trial: 4}
+    full: {time: "8:00:00", shards: 4}
+  chronos2:
+    folder: models/chronos-forecasting/ctf_buildings
+    partition: gpu-rtx6k
+    gpus: 1
+    cpus: 4
+    mem: 40G
+    max_parallel: 4
+    tune: {time: "1:00:00", cpus_per_trial: 4}
+    full: {time: "3:00:00", shards: 4}
+  timesfm:
+    folder: models/timesfm
+    partition: gpu-rtx6k
+    gpus: 1
+    cpus: 4
+    mem: 40G
+    max_parallel: 4
+    tune: {time: "1:00:00", cpus_per_trial: 4}
+    full: {time: "3:00:00", shards: 4}
+  tabpfn:
+    folder: models/ctftabpfn
+    partition: gpu-rtx6k
+    gpus: 1
+    cpus: 4
+    mem: 40G
+    max_parallel: 4
+    tune: {cpus_per_trial: 4}
+    full: {time: "8:00:00", shards: 36}  # guess, to be set after profiling
