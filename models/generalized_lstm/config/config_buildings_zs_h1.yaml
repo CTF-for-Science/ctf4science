@@ -1,0 +1,16 @@
+dataset:
+  name: buildings
+  pair_id: [1, 2]
+model:
+  name: GeneralizedLSTM
+  hidden_size: 128  # placeholder until tuned
+  learning_rate: 0.001  # placeholder until tuned
+  batch_size: 256  # placeholder until tuned
+  num_layers: 3
+  max_steps: 40000
+  patience: 10
+  seed: 0
+  tuning_subset: true
+  validation_stride: 25
+  predict_windows: 512
+  predict_buildings: 48

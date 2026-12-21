@@ -1,0 +1,29 @@
+dataset:
+  name: buildings
+  pair_id: [3]  # clean weather only; pair 4 has the same validation data
+model:
+  name: TiDE
+  temporal_width: 4
+  decoder_output_dim: 8
+  temporal_hidden: 128
+  max_steps: 40000
+  patience: 10
+  seed: 0
+  tuning_subset: true
+  validation_stride: 25
+  predict_windows: 512
+  predict_buildings: 48
+hyperparameters:
+  num_layers:
+    type: choice
+    choices: [1, 2]
+  hidden_size:
+    type: choice
+    choices: [64, 128, 256]
+  learning_rate:
+    type: loguniform
+    lower_bound: 0.00010
+    upper_bound: 0.001
+  batch_size:
+    type: choice
+    choices: [64, 128, 256]

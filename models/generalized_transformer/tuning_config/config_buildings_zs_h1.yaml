@@ -1,0 +1,27 @@
+dataset:
+  name: buildings
+  pair_id: [1]  # pair 2 has the same validation data
+model:
+  name: GeneralizedTransformer
+  n_heads: 4
+  max_steps: 40000
+  patience: 10
+  seed: 0
+  tuning_subset: true
+  validation_stride: 25
+  predict_windows: 512
+  predict_buildings: 48
+hyperparameters:
+  num_layers:
+    type: choice
+    choices: [1, 2]
+  d_model:
+    type: choice
+    choices: [32, 64, 128]
+  learning_rate:
+    type: loguniform
+    lower_bound: 0.00010
+    upper_bound: 0.001
+  batch_size:
+    type: choice
+    choices: [64, 128, 256]

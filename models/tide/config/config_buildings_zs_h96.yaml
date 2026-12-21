@@ -1,0 +1,19 @@
+dataset:
+  name: buildings
+  pair_id: [3, 4, 5, 6]
+model:
+  name: TiDE
+  num_layers: 2  # placeholder until tuned
+  hidden_size: 256  # placeholder until tuned
+  learning_rate: 0.001  # placeholder until tuned
+  batch_size: 256  # placeholder until tuned
+  temporal_width: 4
+  decoder_output_dim: 8
+  temporal_hidden: 128
+  max_steps: 40000
+  patience: 10
+  seed: 0
+  tuning_subset: true
+  validation_stride: 25
+  predict_windows: 512
+  predict_buildings: 48

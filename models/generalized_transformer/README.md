@@ -1,0 +1,49 @@
+# Generalized Transformer
+
+A Transformer encoder ([Vaswani et al.](https://arxiv.org/abs/1706.03762)) trained like the generalized LSTM. Each time step
+of the lookback and, for horizon 96, of the forecast period is one token with a sinusoidal position; a linear layer gives the
+temperature change at each forecast token. For horizon 1 it reads the last lookback token.
+
+Only the `buildings` dataset is supported. The training procedure is shared by the generalized LSTM, Transformer and TiDE
+and lives in `ctf4science/windowed_training.py`; this folder only defines the network.
+
+## Training
+
+- **Zero-shot (`zs_h1`, `zs_h96`):** AdamW on windows drawn uniformly over all source buildings and start times, with
+  linear warm-up, cosine decay and gradient clipping. 10% of the training buildings, in all their excitations, are kept for
+  early stopping; the validation split is never used for it.
+- **Few-shot (`fs_*`):** one copy of the zero-shot network per target building, all parameters adjusted on its Oct-Dec data. All
+  copies are trained in the same steps on one GPU. The last 2 weeks of each building's training data decide when its copy
+  stops; the unchanged zero-shot network is a candidate too. The result does not depend on how buildings are sharded.
+- **Scaling:** inputs are z-scored per channel with the training buildings' statistics. The output is the change from the last seen
+  indoor temperature, divided by its root mean square, so an untrained network is the persistence forecast.
+- **Without future `u`:** set `future_u: false` in the zero-shot config. Fine-tuning inherits it.
+- Training resumes from `checkpoint/pretrain_state.pt` or `finetune_state.pt` after a preemption.
+
+Fixed settings (the tuned ones are in `tuning_config/`; defaults for training are at the top of `windowed_training.py`):
+
+| Setting | Value | Reason |
+|---|---|---|
+| `n_heads` | 4 | selected for all datasets in Thermal-GEMs |
+| feed-forward width | 4 x `d_model` | Vaswani et al. |
+| layer norm | before each block | trains without careful warm-up |
+| dropout | none | Thermal-GEMs selected 0 to 0.04; there are millions of training windows |
+| loss | mean absolute error | the tuning metric; squared error follows the extreme temperatures of the PRBS and ramp sources |
+
+## Usage
+
+In a Slurm job with one GPU, from the repository root:
+
+```bash
+cd models/generalized_transformer && bash setup_env.sh   # links to ../generalized_lstm/.venv; build that first
+cd ../..
+P=models/generalized_transformer/.venv/bin/python
+$P models/generalized_transformer/optimize_parameters.py --config-path models/generalized_transformer/tuning_config/config_buildings_zs_h96.yaml --ray-results-dir <directory on /gscratch>
+$P models/generalized_transformer/run_profile.py models/generalized_transformer/config/config_buildings_zs_h96.yaml --sources 0
+$P models/generalized_transformer/run.py models/generalized_transformer/config/config_buildings_zs_h96.yaml --split validation --subset
+```
+
+Run the zero-shot group first. A few-shot group needs the zero-shot network with the same horizon and source data: it is
+taken from the same run (`--run-id`), from the best zero-shot tuning trial, or from `model.zero_shot_checkpoint_dir`.
+
+Tests: `python -m pytest test_generalized_transformer.py` in this folder and `python -m pytest test/test_windowed_training.py` in the root.

@@ -1,0 +1,12 @@
+dataset:
+  name: buildings
+  pair_id: [10, 12]
+model:
+  name: GeneralizedTransformer
+  learning_rate: 0.0003  # fine-tuning; placeholder until tuned
+  batch_size: 128  # fine-tuning; placeholder until tuned
+  seed: 0
+  tuning_subset: true
+  validation_stride: 25
+  predict_windows: 512
+  predict_buildings: 48
