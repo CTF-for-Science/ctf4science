@@ -105,6 +105,16 @@ def select(settings: dict[str, Any], targets: list[str], mode: str) -> list[tupl
     return sorted(chosen, key=lambda item: not item[1].startswith("zs_"))
 
 
+# How a run is split up, not what the model is. Full runs keep the values of config/, which suit long jobs.
+RUN_SETTINGS = ("predict_windows", "predict_buildings", "batch_windows", "workers")
+
+
+def apply_tuned(settings: dict, tuned: dict, command_line_keys: list[str]) -> dict:
+    """Return the model settings of a full run: tuned values, except run settings and values given with --set."""
+    kept = {key: settings[key] for key in (*RUN_SETTINGS, *command_line_keys) if key in settings}
+    return settings | tuned | kept
+
+
 def tuned_path(model_name: str, group: str) -> Path:
     """Same place as ctf4science.windowed_runner.tuned_config_path (not imported: numpy is slow to load here)."""
     return REPO / "results" / DATASET / model_name / "tuned" / f"{group}.yaml"
@@ -261,8 +271,9 @@ class Submission:
         name = config["model"]["name"]
         tuned = tuned_path(name, group)
         if tuned.exists():
-            overrides = {k: config["model"][k] for k in (i.partition("=")[0] for i in self.args.set or [])}
-            config["model"] |= yaml.safe_load(tuned.read_text())["model"] | overrides
+            command_line_keys = [item.partition("=")[0] for item in self.args.set or []]
+            tuned_settings = yaml.safe_load(tuned.read_text())["model"]
+            config["model"] = apply_tuned(config["model"], tuned_settings, command_line_keys)
             self.notes.append(f"{model}:{group}: tuned settings from {tuned}")
         elif self.args.rehearse or self.args.allow_untuned:
             self.notes.append(f"{model}:{group}: NOT TUNED, uses the values in config/config_buildings_{group}.yaml")
