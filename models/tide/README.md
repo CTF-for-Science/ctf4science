@@ -26,6 +26,7 @@ Fixed settings (the tuned ones are in `tuning_config/`; defaults for training ar
 | `temporal_width` | 4 | fixed in the paper |
 | `decoder_output_dim` | 8 | most common choice in the paper |
 | `temporal_hidden` | 128 | most common choice in the paper |
+| `max_steps` | 80,000 for `zs_*` | the best trials were still improving at the default of 40,000 |
 | decoder hidden size, layers | as the encoder | the search space has one size and one layer count |
 | layer norm | on, except after the temporal decoder | over that block's single output it would return a constant |
 | reversible instance norm | off | inputs and outputs are already relative to the last seen temperature |

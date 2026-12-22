@@ -6,6 +6,7 @@ model:
   seed: 0
   tuning_subset: true
   validation_stride: 25
+  n_trials: 30  # fewer if the time budget runs out first
   predict_windows: 512
   predict_buildings: 48
 hyperparameters:

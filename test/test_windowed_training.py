@@ -83,6 +83,13 @@ def make(case, horizon, folder, zero_shot=None, **overrides):
     return cls({"model": {**architecture, **TRAINING, **overrides}}, group)
 
 
+def make_zero_shot_network(case, folder):
+    """Return the finished zero-shot network in `folder`."""
+    model = make(case, 96, folder)
+    model.fit([SOURCES])
+    return model.network
+
+
 @pytest.fixture(params=CASES)
 def case(request):
     return request.param
@@ -193,6 +200,34 @@ def test_fine_tuning_does_not_depend_on_sharding(case, tmp_path):
         part.fit([SOURCES, TARGETS[:, columns]])
         out = part.predict(lookback[:, :, columns], covariates[:, :, columns], np.arange(len(columns)))
         np.testing.assert_allclose(out, expected[..., columns], atol=2e-3)
+
+
+def test_windows_per_pass_changes_only_rounding(case, tmp_path):
+    make(case, 96, tmp_path / "zs").fit([SOURCES])
+    batch = np.stack([TARGETS[start : start + 192] for start in range(0, 800, 50)])  # (window, time, building, channel)
+    batch = torch.tensor(batch.transpose(2, 0, 1, 3), device=wt.get_device())
+    signatures, losses, gradients = {}, {}, {}
+    for size in (None, 4096, 32):  # the setting left out, its default, and one copy per pass
+        settings = {} if size is None else {"windows_per_pass": size}
+        folder = tmp_path / f"fs{size}"
+        model = make(case, 96, folder, tmp_path / "zs", max_steps=10, eval_every=5, **settings)
+        model.fit([SOURCES, TARGETS])
+        signatures[size] = torch.load(folder / "finetuned.pt", weights_only=True)["signature"]
+        losses[size] = np.array(model.log["finetune"]["history"])
+
+        # Compare gradients at the same parameters: over many steps, Adam amplifies rounding in tiny ones
+        params = {
+            name: value.detach().expand(4, *value.shape).clone().requires_grad_()
+            for name, value in make_zero_shot_network(case, tmp_path / "zs").named_parameters()
+        }
+        model._finetune_step(params, batch, torch.optim.SGD(params.values(), lr=0.0), grad_clip=1.0)
+        gradients[size] = {name: value.grad for name, value in params.items()}
+
+    assert signatures[None] == signatures[4096] != signatures[32]
+    np.testing.assert_array_equal(losses[4096], losses[None])
+    np.testing.assert_allclose(losses[32], losses[None], rtol=1e-4)
+    for name, gradient in gradients[None].items():
+        torch.testing.assert_close(gradients[32][name], gradient, atol=1e-6, rtol=1e-4)
 
 
 def test_future_u_can_be_hidden(case, tmp_path):

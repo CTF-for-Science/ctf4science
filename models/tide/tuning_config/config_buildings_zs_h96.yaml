@@ -6,11 +6,12 @@ model:
   temporal_width: 4
   decoder_output_dim: 8
   temporal_hidden: 128
-  max_steps: 40000
+  max_steps: 80000
   patience: 10
   seed: 0
   tuning_subset: true
   validation_stride: 25
+  n_trials: 30  # fewer if the time budget runs out first
   predict_windows: 512
   predict_buildings: 48
 hyperparameters:
@@ -19,11 +20,11 @@ hyperparameters:
     choices: [1, 2]
   hidden_size:
     type: choice
-    choices: [64, 128, 256]
+    choices: [128, 256, 512]
   learning_rate:
     type: loguniform
     lower_bound: 0.00010
-    upper_bound: 0.001
+    upper_bound: 0.003
   batch_size:
     type: choice
     choices: [64, 128, 256]

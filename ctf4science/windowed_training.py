@@ -30,7 +30,6 @@ N_PAST_FEATURES = 6  # the 4 covariates, the indoor temperature, its difference 
 LEVEL_FEATURE = 4  # index of the indoor temperature among the past features
 N_FUTURE_FEATURES = 4
 SOURCE_EXCITATIONS = 3  # source columns are 3 blocks (PI, PRBS, ramp) of the same buildings
-MAX_WINDOWS_PER_PASS = 4096  # copies x batch size in one pass of fine-tuning, to limit GPU memory
 
 # Training step s draws its batch with random stream s. These two streams are far beyond any step.
 SCALING_DRAW = 2**31 - 1
@@ -61,6 +60,9 @@ FINETUNE_DEFAULTS: dict[str, Any] = {
     "holdout_rows": 1344,  # the last 2 weeks of the target data, kept for early stopping
     "holdout_windows": 128,  # per building, evenly spaced
 }
+# Copies x batch size in one pass of fine-tuning (model setting ``windows_per_pass``). Lower it if a large
+# network runs out of GPU memory. Other values change results by rounding only, but training amplifies that.
+DEFAULT_WINDOWS_PER_PASS = 4096
 
 
 # ----------------------------------------------------------------------------------------
@@ -281,9 +283,9 @@ def windows_of_every_building(series, starts, length: int):
     return series[building, rows]
 
 
-def split_copies(params, windows):
+def split_copies(params, windows, windows_per_pass: int):
     """Yield the stacked parameters and windows of as many copies at a time as fit in one pass."""
-    size = max(1, MAX_WINDOWS_PER_PASS // windows.shape[1])
+    size = max(1, windows_per_pass // windows.shape[1])
     for start in range(0, windows.shape[0], size):
         part = slice(start, start + size)
         yield {name: value[part] for name, value in params.items()}, windows[part]
@@ -338,7 +340,7 @@ class WindowedNeuralModel:
     the defaults above. Zero-shot groups also need the architecture keys; ``future_u: false`` pretrains
     without the control signal of the forecast period. Few-shot groups take the architecture, the
     scaling, ``future_u`` and the initial parameters from ``pretrained.pt`` in the zero-shot group's
-    checkpoint directory (``FitGroup.zero_shot_dir``).
+    checkpoint directory (``FitGroup.zero_shot_dir``); ``windows_per_pass`` limits their GPU memory.
     """
 
     setting_independent = False
@@ -353,6 +355,7 @@ class WindowedNeuralModel:
         self.network = None
         self.scaler = None
         self.stacked = None  # few-shot: parameters with a leading building axis
+        self.windows_per_pass = int(self.settings.get("windows_per_pass", DEFAULT_WINDOWS_PER_PASS))
 
     def build_network(self, architecture: dict[str, Any], horizon: int):
         """Return the untrained ``torch.nn.Module``."""
@@ -541,7 +544,11 @@ class WindowedNeuralModel:
     def _finetune(self, targets: np.ndarray, work_dir: Path) -> None:
         """Fine-tune one copy of the network per target building, or load them if this was already done."""
         hp = self._hyperparameters(FINETUNE_DEFAULTS)
-        sig = signature({"pretrained": self.zero_shot_signature, "training": hp, "data": fingerprint(targets)})
+        identity = {"pretrained": self.zero_shot_signature, "training": hp, "data": fingerprint(targets)}
+        if self.windows_per_pass != DEFAULT_WINDOWS_PER_PASS:
+            # Only then, so that checkpoints from before this setting existed stay valid
+            identity["windows_per_pass"] = self.windows_per_pass
+        sig = signature(identity)
         seed_everything(hp["seed"])
         finished_path = work_dir / "finetuned.pt"
         finished = load_state(finished_path, sig, self.device)
@@ -644,7 +651,7 @@ class WindowedNeuralModel:
         """Take one optimizer step for every copy, each on its own `windows` (copies, batch, length, 5)."""
         optimizer.zero_grad(set_to_none=True)
         # The copies share no parameters, so backward passes over subsets of the copies add up.
-        for part, window in split_copies(params, windows):
+        for part, window in split_copies(params, windows, self.windows_per_pass):
             lookback, covariates, change = split_window(window, self.horizon)
             output = stacked_forward(self.network, part, *self.scaler.features(lookback, covariates))
             loss_per_copy = (output - change / self.scaler.delta).abs().mean(dim=(1, 2))
@@ -663,7 +670,7 @@ class WindowedNeuralModel:
 
         errors = []
         with torch.no_grad():
-            for part, window in split_copies(params, windows):
+            for part, window in split_copies(params, windows, self.windows_per_pass):
                 lookback, covariates, change = split_window(window, self.horizon)
                 output = stacked_forward(self.network, part, *self.scaler.features(lookback, covariates))
                 errors.append((output * self.scaler.delta - change).abs().mean(dim=(1, 2)))

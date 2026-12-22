@@ -27,6 +27,7 @@ Fixed settings (the tuned ones are in `tuning_config/`; defaults for training ar
 | `n_heads` | 4 | selected for all datasets in Thermal-GEMs |
 | feed-forward width | 4 x `d_model` | Vaswani et al. |
 | layer norm | before each block | trains without careful warm-up |
+| `windows_per_pass` | 1024 for `fs_*` | the largest network does not fit in 24 GB of GPU memory at the default of 4096 |
 | dropout | none | Thermal-GEMs selected 0 to 0.04; there are millions of training windows |
 | loss | mean absolute error | the tuning metric; squared error follows the extreme temperatures of the PRBS and ramp sources |
 

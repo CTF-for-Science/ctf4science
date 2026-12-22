@@ -10,7 +10,7 @@ model:
   temporal_width: 4
   decoder_output_dim: 8
   temporal_hidden: 128
-  max_steps: 40000
+  max_steps: 80000
   patience: 10
   seed: 0
   tuning_subset: true
