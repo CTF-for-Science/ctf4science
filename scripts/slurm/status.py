@@ -55,8 +55,9 @@ def score(job: dict[str, Any], finished: bool) -> str:
         return tune_score(job, finished)
     if "profile" in job and Path(job["profile"]).exists():
         report = json.loads(Path(job["profile"]).read_text())
-        hours = report["estimated_test_predict_seconds"]["stride_7"] / 3600
-        return f"fit {report['fit_seconds']:.1f} s, full prediction {hours:.2f} h at stride 7"
+        stride = report.get("test_stride", 1)  # older reports do not name it
+        hours = report["estimated_test_predict_seconds"][f"stride_{stride}"] / 3600
+        return f"fit {report['fit_seconds']:.1f} s, full prediction {hours:.2f} h at stride {stride}"
     if "run_dir" in job and finished:
         scores = []
         for pair in job["pairs"]:

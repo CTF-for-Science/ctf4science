@@ -233,8 +233,13 @@ def test_few_shot_needs_a_matching_zero_shot_network(tmp_path):
 @pytest.mark.parametrize("n_columns", [144, 1350])
 def test_no_held_out_building_is_trained_on_in_any_excitation(n_columns, tmp_path, monkeypatch):
     # Record the columns that pretraining draws windows from: for training and scaling, and for early stopping
-    draws, draw = [], wt.draw_windows
-    monkeypatch.setattr(wt, "draw_windows", lambda s, columns, *a, **k: draws.append(columns) or draw(s, columns, *a, **k))
+    draws, original = [], wt.draw_windows
+
+    def recording_draw_windows(series, columns, *args, **kwargs):
+        draws.append(columns)
+        return original(series, columns, *args, **kwargs)
+
+    monkeypatch.setattr(wt, "draw_windows", recording_draw_windows)
     sources = np.random.default_rng(0).normal(size=(300, n_columns, 5)).astype(np.float32)
     make("tide", 96, tmp_path / "zs", max_steps=2).fit([sources])
 

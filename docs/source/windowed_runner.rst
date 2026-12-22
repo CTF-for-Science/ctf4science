@@ -60,7 +60,7 @@ Each function is called from a script in the model's folder, with the config pat
 Large runs
 ----------
 
-Finished chunks of ``run_test`` are skipped, so the same command continues an interrupted run. A run ID belongs to one configuration, stride and version of the data files; use another ``--run-id``, or ``--restart``, after a change. Work can also be split over jobs:
+Finished chunks of ``run_test`` are skipped, so the same command continues an interrupted run. A run ID belongs to one configuration, stride and version of the data files. After a change, the runner stops and asks for a new ``--run-id``; it never deletes or overwrites a full run. In the same way, a tuning trial needs a new ``model.batch_id``. Only the predictions of a finished tuning trial are deleted, once its scores are saved. Work can also be split over jobs:
 
 .. code-block:: bash
 
@@ -69,6 +69,22 @@ Finished chunks of ``run_test`` are skipped, so the same command continues an in
    python run.py CONFIG --run-id full --merge 8          # combine them into scores
 
 A few-shot model is fitted separately in every shard, to that shard's targets; ``buildings`` then counts within the shard.
+
+Scores on a coarser stride
+--------------------------
+
+A run uses the stride of the dataset, or ``model.test_stride`` for a model that is too slow for it. To compare models on the same windows, score the saved predictions of the finer run on the coarser stride. This does not run the model:
+
+.. code-block:: bash
+
+   python -m ctf4science.windowed_rescore results/buildings/MODEL/RUN_ID --stride 35
+
+It writes ``evaluation_results_stride35.yaml`` and ``per_building_stride35.csv`` next to the normal scores of each pair. The stride must be a multiple of the run's stride. A run on the test year also needs ``--allow-test``. MASE always compares the model and persistence on the same windows, so its denominator is computed again for the chosen stride.
+
+Size of a full run
+------------------
+
+At stride 1, the predictions of one pair with horizon 96 take 1.93 GB (34,849 windows x 96 steps x 144 buildings, float32), and those of a pair with horizon 1 take 20 MB. Predictions are written, read and scored one chunk at a time, so memory does not grow with the number of windows. Merging reads only the error sums of the shards.
 
 Config keys
 -----------
@@ -84,6 +100,7 @@ Config keys
      predict_buildings: 16   # buildings per call of predict
      tuning_subset: true     # run_validation: use tuning_subset.yaml
      validation_stride: 25   # run_validation: stride of the validation windows
+     test_stride: 7          # run_test: only for a slow model; a multiple of the dataset's stride, which is the default
 
 Class and Function References
 -----------------------------
@@ -99,3 +116,10 @@ Class and Function References
    run_validation
    run_profile
    tuned_config_path
+
+.. currentmodule:: ctf4science.windowed_rescore
+
+.. autosummary::
+   :toctree: generated/
+
+   rescore

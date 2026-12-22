@@ -50,6 +50,10 @@ $S/submit.py full lstm --submit-full                                 # READS THE
 - Settings come from `config/`, updated with the tuned ones. A group that is not tuned is refused, unless
   `--allow-untuned` is given (a rehearsal only prints a note).
 - Scores go to `results/buildings/<model>/<run ID>/pair<N>/evaluation_results.yaml`.
+- The windows have the dataset's stride (1), or the model setting `test_stride`, e.g. `--set test_stride=7`.
+- To score saved predictions on a coarser stride, for a fair comparison with such a model, submit
+  `.venv/bin/python -m ctf4science.windowed_rescore RUN_DIR --stride 7` as a small CPU job (1 CPU, 8 GB). It writes
+  `evaluation_results_stride7.yaml` next to the normal scores. Runs on year 2 also need `--allow-test`.
 
 ## Status, preempted and failed jobs
 

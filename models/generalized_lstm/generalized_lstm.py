@@ -3,7 +3,7 @@
 import torch
 from torch import nn
 
-from ctf4science.windowed_training import N_FUTURE_FEATURES, N_PAST_FEATURES, WindowedNeuralModel
+from ctf4science.windowed_training import LEVEL_FEATURE, N_PAST_FEATURES, WindowedNeuralModel
 
 
 class LSTMNetwork(nn.Module):
@@ -27,13 +27,15 @@ class LSTMNetwork(nn.Module):
     @staticmethod
     def sequence(past, future):
         """Join (..., 96, 6) past and (..., horizon, 4) future features into one input sequence."""
-        x = torch.cat([past, torch.zeros_like(past[..., :1])], dim=-1)
+        past_flag = torch.zeros_like(past[..., :1])
+        past_steps = torch.cat([past, past_flag], dim=-1)
         if future is None:
-            return x
-        shape = (*future.shape[:-1], 1)
-        level = past[..., -1:, N_FUTURE_FEATURES : N_FUTURE_FEATURES + 1].expand(shape)
-        ones = torch.ones(shape, device=past.device, dtype=past.dtype)
-        return torch.cat([x, torch.cat([future, level, 0 * ones, ones], dim=-1)], dim=-2)
+            return past_steps
+        last_level = past[..., -1:, [LEVEL_FEATURE]].expand(*future.shape[:-1], 1)
+        no_change = torch.zeros_like(last_level)
+        future_flag = torch.ones_like(last_level)
+        future_steps = torch.cat([future, last_level, no_change, future_flag], dim=-1)
+        return torch.cat([past_steps, future_steps], dim=-2)
 
     def forward(self, past, future):
         steps = 1 if future is None else future.shape[-2]

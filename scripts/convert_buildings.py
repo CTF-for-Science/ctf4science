@@ -103,7 +103,7 @@ EXPECTED_SOURCE_FILES = 450
 ALLOWED_SOURCE_DIRS = (1, 3)
 
 # --- Evaluation -----------------------------------------------------------
-STRIDE = 7  # steps between forecast starts, for every pair
+STRIDE = 1  # steps between forecast starts, for every pair
 
 # --- G3 noise -------------------------------------------------------------
 NOISE_SEED = 0

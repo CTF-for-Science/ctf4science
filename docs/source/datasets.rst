@@ -605,7 +605,9 @@ The API cuts the year-2 series into windows. Window ``i`` has:
 
 The noise is a setting of the conversion script (additive Gaussian, 10% of each weather channel's standard deviation) and may still change; it is recorded under ``metadata.noisy_weather`` in ``buildings.yaml``. Models are never trained on noisy weather.
 
-The stride is a dataset setting, not a model setting, so every model is scored on the same windows. All 12 pairs share ``evaluation_params.stride``; a pair cannot set its own. It is provisionally 7. As 7 has no common factor with 96, the forecasts start at every time of day. Only windows that end inside the series are kept, so year 2 gives 4,992 windows per building for G1 and 4,979 for G2 and G3.
+The stride is a dataset setting, not a model setting, so every model is scored on the same windows. All 12 pairs share ``evaluation_params.stride``; a pair cannot set its own. It is 1: a forecast starts at every 15-minute step. Only windows that end inside the series are kept, so year 2 gives 34,944 windows per building for G1 and 34,849 for G2 and G3.
+
+A model that is too slow for this can set ``test_stride`` in its config, a multiple of the dataset's stride. It then forecasts a subset of the same windows. Compare it with other models on that subset only; ``python -m ctf4science.windowed_rescore`` scores their saved predictions there (see :doc:`windowed_runner <windowed_runner>`).
 
 .. note::
 

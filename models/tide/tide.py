@@ -5,9 +5,9 @@ import torch.nn.functional as F
 from torch import nn
 
 from ctf4science.windowed_training import (
+    LEVEL_FEATURE,
     LOOKBACK,
     N_FUTURE_FEATURES,
-    N_PAST_FEATURES,
     WindowedNeuralModel,
 )
 
@@ -17,12 +17,19 @@ class ResidualBlock(nn.Module):
 
     def __init__(self, n_in: int, n_hidden: int, n_out: int, layer_norm: bool = True):
         super().__init__()
-        self.hidden, self.out = nn.Linear(n_in, n_hidden), nn.Linear(n_hidden, n_out)
+        self.hidden = nn.Linear(n_in, n_hidden)
+        self.out = nn.Linear(n_hidden, n_out)
         self.skip = nn.Linear(n_in, n_out)
         self.norm = nn.LayerNorm(n_out) if layer_norm else nn.Identity()
 
     def forward(self, x):
         return self.norm(self.out(F.relu(self.hidden(x))) + self.skip(x))
+
+
+def residual_stack(sizes: list[int], n_hidden: int) -> nn.Sequential:
+    """Chain residual blocks that map sizes[0] to sizes[1], sizes[1] to sizes[2], and so on."""
+    blocks = [ResidualBlock(n_in, n_hidden, n_out) for n_in, n_out in zip(sizes, sizes[1:])]
+    return nn.Sequential(*blocks)
 
 
 class TiDENetwork(nn.Module):
@@ -37,13 +44,13 @@ class TiDENetwork(nn.Module):
 
     def __init__(self, hidden_size, num_layers, temporal_width, decoder_output_dim, temporal_hidden, horizon):
         super().__init__()
-        self.horizon, self.decoder_output_dim = horizon, decoder_output_dim
+        self.horizon = horizon
+        self.decoder_output_dim = decoder_output_dim
         covariate_steps = LOOKBACK + (horizon if horizon > 1 else 0)
         self.project = ResidualBlock(N_FUTURE_FEATURES, hidden_size, temporal_width)
-        sizes = [LOOKBACK + 1 + covariate_steps * temporal_width] + [hidden_size] * num_layers
-        self.encoder = nn.Sequential(*(ResidualBlock(a, hidden_size, b) for a, b in zip(sizes, sizes[1:])))
-        sizes = [hidden_size] * num_layers + [decoder_output_dim * horizon]
-        self.decoder = nn.Sequential(*(ResidualBlock(a, hidden_size, b) for a, b in zip(sizes, sizes[1:])))
+        n_encoder_inputs = LOOKBACK + 1 + covariate_steps * temporal_width
+        self.encoder = residual_stack([n_encoder_inputs] + [hidden_size] * num_layers, hidden_size)
+        self.decoder = residual_stack([hidden_size] * num_layers + [decoder_output_dim * horizon], hidden_size)
         # No layer norm here: over a single output it would return a constant.
         width = decoder_output_dim + (temporal_width if horizon > 1 else 0)
         self.temporal = ResidualBlock(width, temporal_hidden, 1, layer_norm=False)
@@ -54,11 +61,13 @@ class TiDENetwork(nn.Module):
             nn.init.zeros_(layer.bias)
 
     def forward(self, past, future):
-        covariates, level, change = past[..., :N_FUTURE_FEATURES], past[:, -1, N_PAST_FEATURES - 2], past[..., -1]
+        covariates = past[..., :N_FUTURE_FEATURES]
+        last_level = past[:, -1, [LEVEL_FEATURE]]
+        change = past[..., -1]
         if future is not None:
             covariates = torch.cat([covariates, future], dim=1)
         projected = self.project(covariates)
-        code = self.encoder(torch.cat([change, level[:, None], projected.flatten(1)], dim=1))
+        code = self.encoder(torch.cat([change, last_level, projected.flatten(1)], dim=1))
         steps = self.decoder(code).reshape(past.shape[0], self.horizon, self.decoder_output_dim)
         if future is not None:
             steps = torch.cat([steps, projected[:, LOOKBACK:]], dim=-1)

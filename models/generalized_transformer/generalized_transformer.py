@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from ctf4science.windowed_training import (
+    LEVEL_FEATURE,
     LOOKBACK,
     N_FUTURE_FEATURES,
     N_PAST_FEATURES,
@@ -30,17 +31,19 @@ class EncoderLayer(nn.Module):
     def __init__(self, d_model: int, n_heads: int):
         super().__init__()
         self.n_heads = n_heads
-        self.norm1, self.norm2 = nn.LayerNorm(d_model), nn.LayerNorm(d_model)
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
         self.qkv = nn.Linear(d_model, 3 * d_model)
         self.project = nn.Linear(d_model, d_model)
         self.expand = nn.Linear(d_model, 4 * d_model)
         self.contract = nn.Linear(4 * d_model, d_model)
 
     def forward(self, x):
-        b, t, d = x.shape
-        q, k, v = self.qkv(self.norm1(x)).view(b, t, 3, self.n_heads, d // self.n_heads).permute(2, 0, 3, 1, 4).unbind(0)
-        attended = F.scaled_dot_product_attention(q, k, v)
-        x = x + self.project(attended.transpose(1, 2).reshape(b, t, d))
+        batch, steps, width = x.shape
+        heads = self.qkv(self.norm1(x)).view(batch, steps, 3, self.n_heads, width // self.n_heads)
+        query, key, value = heads.permute(2, 0, 3, 1, 4).unbind(0)  # each (batch, head, step, width per head)
+        attended = F.scaled_dot_product_attention(query, key, value)
+        x = x + self.project(attended.transpose(1, 2).reshape(batch, steps, width))
         return x + self.contract(F.gelu(self.expand(self.norm2(x))))
 
 
@@ -71,8 +74,9 @@ class TransformerNetwork(nn.Module):
         steps = 1
         if future is not None:
             steps = future.shape[1]
-            level = past[:, -1:, N_FUTURE_FEATURES : N_FUTURE_FEATURES + 1].expand(-1, steps, -1)
-            x = torch.cat([x, self.embed_future(torch.cat([future, level], dim=-1))], dim=1)
+            last_level = past[:, -1:, [LEVEL_FEATURE]].expand(-1, steps, -1)
+            future_tokens = self.embed_future(torch.cat([future, last_level], dim=-1))
+            x = torch.cat([x, future_tokens], dim=1)
         x = x + self.positions[: x.shape[1]]
         for layer in self.layers:
             x = layer(x)

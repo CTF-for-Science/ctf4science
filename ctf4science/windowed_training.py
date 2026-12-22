@@ -27,15 +27,20 @@ LOOKBACK = 96
 TARGET_CHANNEL = 3
 COVARIATE_CHANNELS = [0, 1, 2, 4]  # diffuse solar, direct solar, outdoor temperature, u
 N_PAST_FEATURES = 6  # the 4 covariates, the indoor temperature, its difference from the last seen value
+LEVEL_FEATURE = 4  # index of the indoor temperature among the past features
 N_FUTURE_FEATURES = 4
+SOURCE_EXCITATIONS = 3  # source columns are 3 blocks (PI, PRBS, ramp) of the same buildings
+MAX_WINDOWS_PER_PASS = 4096  # copies x batch size in one pass of fine-tuning, to limit GPU memory
+
+# Training step s draws its batch with random stream s. These two streams are far beyond any step.
+SCALING_DRAW = 2**31 - 1
+HOLDOUT_DRAW = 2**31 - 2
 
 # Fixed training parameters. A config may override any of them under ``model:``.
 TRAINING_DEFAULTS: dict[str, Any] = {
     "seed": 0,
-    "loss": "mae",
     "weight_decay": 0.01,
     "grad_clip": 1.0,
-    "source_excitations": 3,  # columns i, i + n/3 and i + 2n/3 of the sources are the same building
     "predict_batch": 4096,
     "checkpoint_seconds": 300,  # time between saved states; 144 fine-tuned copies take a few GB
 }
@@ -55,7 +60,6 @@ FINETUNE_DEFAULTS: dict[str, Any] = {
     "patience": 6,
     "holdout_rows": 1344,  # the last 2 weeks of the target data, kept for early stopping
     "holdout_windows": 128,  # per building, evenly spaced
-    "max_windows_per_pass": 4096,  # copies x batch size in one backward pass (memory limit)
 }
 
 
@@ -74,7 +78,7 @@ def get_device():
 
 
 def seed_everything(seed: int) -> None:
-    """Seed Python-independent sources of randomness and ask cuDNN for deterministic kernels."""
+    """Seed NumPy and PyTorch and ask cuDNN for deterministic kernels."""
     import torch
 
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # needed by deterministic cuDNN LSTMs
@@ -121,17 +125,23 @@ def load_state(path: Path, sig: str, device) -> dict[str, Any] | None:
         return None
     state = torch.load(path, map_location=device, weights_only=True)
     if state["signature"] != sig:
-        raise ValueError(f"{path} belongs to other settings or data; use a new run ID or --restart")
+        raise ValueError(
+            f"{path} belongs to other settings or data. Nothing was deleted; use a new --run-id (full run) or "
+            "model.batch_id (tuning trial)."
+        )
     return state
 
 
-def elementwise_loss(error, kind: str):
-    """Return the ``mse`` or ``mae`` loss of each forecast value, given the scaled error."""
-    if kind == "mse":
-        return error.square()
-    if kind == "mae":
-        return error.abs()
-    raise ValueError(f"model.loss must be 'mse' or 'mae', got {kind!r}")
+def copy_tensors(tensors: dict[str, Any]) -> dict[str, Any]:
+    """Return detached copies of the tensors in a dictionary."""
+    return {name: value.detach().clone() for name, value in tensors.items()}
+
+
+def series_on_device(array: np.ndarray, device):
+    """Copy a (time, building, channel) array to the device as a (building, time, channel) tensor."""
+    import torch
+
+    return torch.tensor(array).to(device).transpose(0, 1).contiguous()
 
 
 def learning_rate_factor(step: int, warmup: int, total: int) -> float:
@@ -142,11 +152,18 @@ def learning_rate_factor(step: int, warmup: int, total: int) -> float:
     return 0.01 + 0.99 * 0.5 * (1.0 + float(np.cos(np.pi * progress)))
 
 
-def holdout_columns(n_columns: int, excitations: int, fraction: float, seed: int) -> np.ndarray:
+def set_learning_rate(optimizer, step: int, hp: dict[str, Any]) -> None:
+    """Set the learning rate of training step `step`."""
+    factor = learning_rate_factor(step, hp["warmup_steps"], hp["max_steps"])
+    for group in optimizer.param_groups:
+        group["lr"] = hp["learning_rate"] * factor
+
+
+def holdout_columns(n_columns: int, fraction: float, seed: int) -> np.ndarray:
     r"""Choose the source columns kept for early stopping, whole buildings at a time.
 
-    The source columns are `excitations` blocks (PI, PRBS, ramp) of the same buildings in the same
-    order, also in the tuning subset: with n columns, i, i + n/3 and i + 2n/3 are one building.
+    The source columns are 3 blocks (PI, PRBS, ramp) of the same buildings in the same order
+    in the tuning subset: with n columns, i, i + n/3 and i + 2n/3 are one building.
 
     Returns
     -------
@@ -158,16 +175,17 @@ def holdout_columns(n_columns: int, excitations: int, fraction: float, seed: int
     ValueError
         If the columns do not divide into blocks of at least 2 buildings.
     """
-    if n_columns % excitations or n_columns < 2 * excitations:
+    if n_columns % SOURCE_EXCITATIONS != 0 or n_columns < 2 * SOURCE_EXCITATIONS:
         raise ValueError(
-            f"{n_columns} source columns are not {excitations} blocks of the same (at least 2) buildings, so no whole "
-            "building can be held out for early stopping"
+            f"{n_columns} source columns are not {SOURCE_EXCITATIONS} blocks of the same (at least 2) buildings, "
+            "so no whole building can be held out for early stopping"
         )
-    n_buildings = n_columns // excitations
+    n_buildings = n_columns // SOURCE_EXCITATIONS
     n_hold = min(n_buildings - 1, max(1, round(fraction * n_buildings)))
-    mask = np.zeros(n_buildings, dtype=bool)
-    mask[np.random.default_rng(seed).permutation(n_buildings)[:n_hold]] = True
-    return np.tile(mask, excitations)
+    shuffled = np.random.default_rng(seed).permutation(n_buildings)
+    is_held_out = np.zeros(n_buildings, dtype=bool)
+    is_held_out[shuffled[:n_hold]] = True
+    return np.tile(is_held_out, SOURCE_EXCITATIONS)
 
 
 class Scaler:
@@ -180,24 +198,34 @@ class Scaler:
     """
 
     def __init__(self, mean, std, delta, future_u: bool = True):
-        self.mean, self.std, self.delta, self.future_u = mean, std, delta, future_u
+        self.mean = mean
+        self.std = std
+        self.delta = delta
+        self.future_u = future_u
 
     @classmethod
     def from_windows(cls, series, columns, horizon: int, seed: int, future_u: bool = True) -> "Scaler":
         """Compute the scaling from `series` (building, time, channel), using only `columns`."""
         import torch
 
-        # One column at a time in float64: about 35k rows each, so memory stays small.
-        count, total, square = 0, 0.0, 0.0
-        for c in columns.tolist():
-            x = series[c].double()
-            count, total, square = count + x.shape[0], total + x.sum(0), square + (x**2).sum(0)
-        mean = total / count
-        std = (square / count - mean**2).clamp_min(0).sqrt()
+        # One column at a time, because a float64 copy of all sources would take 2 GB.
+        n_rows = 0
+        total = 0.0
+        total_of_squares = 0.0
+        for column in columns.tolist():
+            values = series[column].double()
+            n_rows += values.shape[0]
+            total = total + values.sum(0)
+            total_of_squares = total_of_squares + (values**2).sum(0)
+        mean = total / n_rows
+        std = (total_of_squares / n_rows - mean**2).clamp_min(0).sqrt()
         std = torch.where(std < 1e-6, torch.ones_like(std), std)
-        windows = draw_windows(series, columns, 65536, horizon, step_generator(seed, -1 % 2**31, series.device), 1)
+
+        generator = step_generator(seed, SCALING_DRAW, series.device)
+        windows = draw_windows(series, columns, 65536, horizon, generator, lookback=1)
         change = windows[:, 1:, TARGET_CHANNEL] - windows[:, :1, TARGET_CHANNEL]
-        return cls(mean.float(), std.float(), change.square().mean().sqrt().clamp_min(1e-6), future_u)
+        delta = change.square().mean().sqrt().clamp_min(1e-6)
+        return cls(mean.float(), std.float(), delta, future_u)
 
     def state(self) -> dict[str, Any]:
         """Return the tensors needed to rebuild the scaler."""
@@ -244,12 +272,30 @@ def draw_windows(series, columns, n: int, horizon: int, generator, lookback: int
     return series[col[:, None], rows]
 
 
+def windows_of_every_building(series, starts, length: int):
+    """Cut windows at the same start times from every building: (building, start, length, channel)."""
+    import torch
+
+    building = torch.arange(series.shape[0], device=series.device)[:, None, None]
+    rows = starts[:, None] + torch.arange(length, device=series.device)
+    return series[building, rows]
+
+
+def split_copies(params, windows):
+    """Yield the stacked parameters and windows of as many copies at a time as fit in one pass."""
+    size = max(1, MAX_WINDOWS_PER_PASS // windows.shape[1])
+    for start in range(0, windows.shape[0], size):
+        part = slice(start, start + size)
+        yield {name: value[part] for name, value in params.items()}, windows[part]
+
+
 def split_window(window, horizon: int):
     """Split (..., 96 + horizon, 5) windows into lookback, covariates (None for horizon 1) and target change."""
     lookback = window[..., :LOOKBACK, :]
     future = window[..., LOOKBACK:, :]
     change = future[..., TARGET_CHANNEL] - lookback[..., -1:, TARGET_CHANNEL]
-    return lookback, (future[..., COVARIATE_CHANNELS] if horizon > 1 else None), change
+    covariates = future[..., COVARIATE_CHANNELS] if horizon > 1 else None
+    return lookback, covariates, change
 
 
 def stacked_forward(network, params, past, future):
@@ -260,17 +306,22 @@ def stacked_forward(network, params, past, future):
     """
     import torch
 
-    def single(p, x, z):
-        return torch.func.functional_call(network, p, (x, z))
+    def run_copy(copy_params, copy_past, copy_future):
+        return torch.func.functional_call(network, copy_params, (copy_past, copy_future))
 
     if getattr(network, "vmap_supported", True):
-        return torch.func.vmap(single, in_dims=(0, 0, None if future is None else 0))(params, past, future)
-    # unbind, not indexing: the backward pass of v[i] would allocate all K copies for every i
-    copies = zip(*(v.unbind(0) for v in params.values()))
-    futures = [None] * len(past) if future is None else future
+        future_dim = None if future is None else 0
+        return torch.func.vmap(run_copy, in_dims=(0, 0, future_dim))(params, past, future)
+
+    # unbind, not indexing: the backward pass of value[i] would allocate all K copies for every i
+    unstacked = {name: value.unbind(0) for name, value in params.items()}
+    outputs = []
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="RNN module weights are not part of single contiguous chunk")
-        return torch.stack([single(dict(zip(params, p)), x, z) for p, x, z in zip(copies, past, futures)])
+        for i in range(len(past)):
+            copy_params = {name: values[i] for name, values in unstacked.items()}
+            outputs.append(run_copy(copy_params, past[i], None if future is None else future[i]))
+    return torch.stack(outputs)
 
 
 # ----------------------------------------------------------------------------------------
@@ -307,7 +358,6 @@ class WindowedNeuralModel:
         """Return the untrained ``torch.nn.Module``."""
         raise NotImplementedError
 
-    # -- fit -----------------------------------------------------------------------------
     def fit(self, train_data: list[np.ndarray]) -> None:
         """Pretrain on the sources, or fine-tune one copy of the zero-shot network per target building."""
         work_dir = Path(self.group.checkpoint_dir)
@@ -320,149 +370,130 @@ class WindowedNeuralModel:
         (work_dir / "fit_log.json").write_text(json.dumps(self.log, indent=1))
 
     def _hyperparameters(self, defaults: dict[str, Any]) -> dict[str, Any]:
-        """Return the defaults, overridden by the config, with the learning rate and batch size."""
+        """Return the settings that determine the fit: the defaults, overridden by the config."""
         hp = {**TRAINING_DEFAULTS, **defaults}
-        hp.update({k: self.settings[k] for k in hp if k in self.settings})
-        hp.update({k: self.settings[k] for k in ("learning_rate", "batch_size")})
-        self.predict_batch = int(hp.pop("predict_batch"))  # these two do not affect the fit
-        self.checkpoint_seconds = float(hp.pop("checkpoint_seconds"))
+        for key in hp:
+            hp[key] = self.settings.get(key, hp[key])
+        for key in ("learning_rate", "batch_size"):
+            hp[key] = self.settings[key]
+        # These two do not affect the fit, so they are not part of a checkpoint's signature.
+        self.predict_batch = hp.pop("predict_batch")
+        self.checkpoint_seconds = hp.pop("checkpoint_seconds")
         return hp
 
-    def _restore(self, state: dict[str, Any]) -> None:
-        """Rebuild the network and scaler of a finished pretraining."""
-        self.network = self.build_network(state["architecture"], self.horizon).to(self.device)
-        self.network.load_state_dict(state["network"])
-        self.scaler = Scaler(**state["scaler"])
-        self.pretrained_signature = state["signature"]
-        self.log["parameters"] = sum(p.numel() for p in self.network.parameters())
-
-    def _load_zero_shot(self, sources: np.ndarray) -> None:
-        import torch
-
-        folder = getattr(self.group, "zero_shot_dir", None)
-        if folder is None:
-            raise FileNotFoundError(
-                f"{self.group.name} fine-tunes the zero-shot {type(self).__name__} with horizon {self.horizon}, but "
-                "none was found. Tune or fit that zero-shot group first, or set model.zero_shot_checkpoint_dir."
-            )
-        path = Path(folder) / "pretrained.pt"
-        if not path.exists():
-            raise FileNotFoundError(f"{path} does not exist: the zero-shot fit has not finished")
-        state = torch.load(path, map_location=self.device, weights_only=True)
-        if (state["model"], state["horizon"]) != (type(self).__name__, self.horizon):
-            raise ValueError(f"{path} holds {state['model']} with horizon {state['horizon']}")
-        if state["data"] != fingerprint(sources):
-            # For example a tuning checkpoint, trained on a subset of the buildings, in a full run
-            raise ValueError(f"{path} was pretrained on other source data than this run's")
-        self._restore(state)
-
+    # -- pretraining ---------------------------------------------------------------------
     def _pretrain(self, sources: np.ndarray, work_dir: Path) -> None:
-        import torch
-
+        """Train the network on the sources, or load it if this was already done."""
         hp = self._hyperparameters(PRETRAIN_DEFAULTS)
-        architecture = {k: self.settings[k] for k in self.architecture_keys}
-        identity = {"model": type(self).__name__, "horizon": self.horizon, "data": fingerprint(sources)}
-        sig = signature({**identity, "architecture": architecture, "training": hp})
-        finished, state_path = work_dir / "pretrained.pt", work_dir / "pretrain_state.pt"
-        seed = int(hp["seed"])
-        seed_everything(seed)
-        done = load_state(finished, sig, self.device)
-        if done is not None:
-            print(f"[windowed_training] pretraining already finished: {finished}", flush=True)
-            self._restore(done)
-            self.log["pretrain"] = done["log"]
-            return
-        self.network = self.build_network(architecture, self.horizon).to(self.device)
+        identity = {
+            "model": type(self).__name__,
+            "horizon": self.horizon,
+            "data": fingerprint(sources),
+            "architecture": {key: self.settings[key] for key in self.architecture_keys},
+        }
+        sig = signature({**identity, "training": hp})
+        seed_everything(hp["seed"])
+        finished_path = work_dir / "pretrained.pt"
+        finished = load_state(finished_path, sig, self.device)
+        if finished is None:
+            state_path = work_dir / "pretrain_state.pt"
+            network, log = self._train_on_sources(sources, identity["architecture"], hp, state_path, sig)
+            finished = {**identity, "signature": sig, "network": network, "scaler": self.scaler.state(), "log": log}
+            save_atomic(finished, finished_path)
+            state_path.unlink(missing_ok=True)
+        else:
+            print(f"[pretrain] already finished: {finished_path}", flush=True)
+        self._use_pretrained(finished)
+        self.log["pretrain"] = finished["log"]
+
+    def _train_on_sources(self, sources, architecture, hp, state_path: Path, sig: str):
+        """Run the training loop; returns the best network's state dictionary and the log."""
+        import torch
 
         begin = time.time()
-        held = holdout_columns(sources.shape[1], int(hp["source_excitations"]), hp["holdout_fraction"], seed)
-        train_columns = torch.from_numpy(np.flatnonzero(~held)).to(self.device)
-        held_columns = torch.from_numpy(np.flatnonzero(held)).to(self.device)
-        series = torch.tensor(sources).to(self.device).transpose(0, 1).contiguous()
-        self.scaler = Scaler.from_windows(series, train_columns, self.horizon, seed, bool(hp["future_u"]))
-        # Fixed early-stopping windows; -2 keeps their draw apart from every training step's.
-        eval_windows = draw_windows(
-            series, held_columns, int(hp["holdout_windows"]), self.horizon, step_generator(seed, 2**31 - 2, self.device)
+        seed, horizon, device = hp["seed"], self.horizon, self.device
+        self.network = self.build_network(architecture, horizon).to(device)
+        held_out = holdout_columns(sources.shape[1], hp["holdout_fraction"], seed)
+        train_columns = torch.from_numpy(np.flatnonzero(~held_out)).to(device)
+        held_columns = torch.from_numpy(np.flatnonzero(held_out)).to(device)
+        series = series_on_device(sources, device)
+        self.scaler = Scaler.from_windows(series, train_columns, horizon, seed, hp["future_u"])
+        held_windows = draw_windows(
+            series, held_columns, hp["holdout_windows"], horizon, step_generator(seed, HOLDOUT_DRAW, device)
         )
-        persistence = float(split_window(eval_windows, self.horizon)[2].abs().mean())
+        persistence = float(split_window(held_windows, horizon)[2].abs().mean())
         optimizer = torch.optim.AdamW(
             self.network.parameters(), lr=hp["learning_rate"], weight_decay=hp["weight_decay"]
         )
-        start_step, best, stale, history, elapsed = 0, self._eval_network(eval_windows), 0, [], 0.0
-        best_state = {k: v.detach().clone() for k, v in self.network.state_dict().items()}
-        state = load_state(state_path, sig, self.device)
+
+        run = {
+            "step": 0,
+            "best": self._eval_network(held_windows),
+            "best_network": copy_tensors(self.network.state_dict()),
+            "stale": 0,  # evaluations since the best one
+            "history": [],
+            "elapsed": 0.0,
+        }
+        state = load_state(state_path, sig, device)
         if state is not None:
             self.network.load_state_dict(state["network"])
             optimizer.load_state_dict(state["optimizer"])
-            best_state, best, stale = state["best_state"], state["best"], state["stale"]
-            start_step, history, elapsed = state["step"], state["history"], state["elapsed"]
-            print(f"[windowed_training] resuming pretraining at step {start_step}", flush=True)
+            run = state["run"]
+            print(f"[pretrain] resuming at step {run['step']}", flush=True)
+        earlier = run["elapsed"]
 
-        total, every, batch = int(hp["max_steps"]), int(hp["eval_every"]), int(hp["batch_size"])
-        step, saved = start_step, time.time()
-        running = torch.zeros((), device=self.device)
-        while step < total and stale < hp["patience"]:
-            window = draw_windows(series, train_columns, batch, self.horizon, step_generator(seed, step, self.device))
-            lookback, covariates, change = split_window(window, self.horizon)
-            for g in optimizer.param_groups:
-                g["lr"] = hp["learning_rate"] * learning_rate_factor(step, int(hp["warmup_steps"]), total)
-            output = self.network(*self.scaler.features(lookback, covariates))
-            loss = elementwise_loss(output - change / self.scaler.delta, hp["loss"]).mean()
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.network.parameters(), hp["grad_clip"])
-            optimizer.step()
-            running += loss.detach()
-            step += 1
-            if step % every == 0 or step == total:
-                mae = self._eval_network(eval_windows)
-                history.append([step, float(running) / every, mae])
-                running.zero_()
-                if mae < best:  # False for NaN, so a diverged network is never kept
-                    best, stale = mae, 0
-                    best_state = {k: v.detach().clone() for k, v in self.network.state_dict().items()}
-                else:
-                    stale += 1
-                print(
-                    f"[pretrain] step {step}/{total} loss {history[-1][1]:.4f} held-out MAE {mae:.4f} K "
-                    f"(persistence {persistence:.4f}) {time.time() - begin:.0f}s",
-                    flush=True,
-                )
-                if time.time() - saved >= self.checkpoint_seconds:
-                    save_atomic(
-                        {
-                            "signature": sig,
-                            "network": self.network.state_dict(),
-                            "optimizer": optimizer.state_dict(),
-                            "best_state": best_state,
-                            "best": best,
-                            "stale": stale,
-                            "step": step,
-                            "history": history,
-                            "elapsed": elapsed + time.time() - begin,
-                        },
-                        state_path,
-                    )
-                    saved = time.time()
+        saved = time.time()
+        loss_sum = torch.zeros((), device=device)
+        while run["step"] < hp["max_steps"] and run["stale"] < hp["patience"]:
+            generator = step_generator(seed, run["step"], device)
+            window = draw_windows(series, train_columns, hp["batch_size"], horizon, generator)
+            set_learning_rate(optimizer, run["step"], hp)
+            loss_sum += self._pretrain_step(window, optimizer, hp["grad_clip"])
+            run["step"] += 1
+            if run["step"] % hp["eval_every"] != 0 and run["step"] != hp["max_steps"]:
+                continue
+
+            mae = self._eval_network(held_windows)
+            run["history"].append([run["step"], float(loss_sum) / hp["eval_every"], mae])
+            loss_sum.zero_()
+            if mae < run["best"]:  # False for NaN, so a diverged network is never kept
+                run["best"] = mae
+                run["best_network"] = copy_tensors(self.network.state_dict())
+                run["stale"] = 0
+            else:
+                run["stale"] += 1
+            run["elapsed"] = earlier + time.time() - begin
+            print(
+                f"[pretrain] step {run['step']}/{hp['max_steps']} loss {run['history'][-1][1]:.4f} "
+                f"held-out MAE {mae:.4f} K (persistence {persistence:.4f}) {run['elapsed']:.0f}s",
+                flush=True,
+            )
+            if time.time() - saved >= self.checkpoint_seconds:
+                state = {"network": self.network.state_dict(), "optimizer": optimizer.state_dict(), "run": run}
+                save_atomic({"signature": sig, **state}, state_path)
+                saved = time.time()
+
         log = {
-            "seconds": elapsed + time.time() - begin,
-            "steps": step,
-            "best_heldout_mae": best,
+            "seconds": run["elapsed"],
+            "steps": run["step"],
+            "best_heldout_mae": run["best"],
             "persistence_heldout_mae": persistence,
-            "history": history,
+            "history": run["history"],
         }
-        self.log["pretrain"] = log
-        state = {
-            **identity,
-            "signature": sig,
-            "architecture": architecture,
-            "network": best_state,
-            "scaler": self.scaler.state(),
-            "log": log,
-        }
-        save_atomic(state, finished)
-        state_path.unlink(missing_ok=True)
-        self._restore(state)
+        return run["best_network"], log
+
+    def _pretrain_step(self, window, optimizer, grad_clip: float):
+        """Take one optimizer step on a batch of windows; returns the loss."""
+        import torch
+
+        lookback, covariates, change = split_window(window, self.horizon)
+        output = self.network(*self.scaler.features(lookback, covariates))
+        loss = (output - change / self.scaler.delta).abs().mean()
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.network.parameters(), grad_clip)
+        optimizer.step()
+        return loss.detach()
 
     def _eval_network(self, windows) -> float:
         """Return the MAE in K of the current network on `windows`."""
@@ -471,147 +502,174 @@ class WindowedNeuralModel:
         error = torch.zeros((), device=self.device, dtype=torch.float64)
         self.network.eval()
         with torch.no_grad():
-            for chunk in windows.split(self.predict_batch):
-                lookback, covariates, change = split_window(chunk, self.horizon)
+            for part in windows.split(self.predict_batch):
+                lookback, covariates, change = split_window(part, self.horizon)
                 output = self.network(*self.scaler.features(lookback, covariates)) * self.scaler.delta
                 error += (output - change).abs().sum()
         self.network.train()
         return float(error / (windows.shape[0] * self.horizon))
 
-    def _finetune(self, targets: np.ndarray, work_dir: Path) -> None:
+    def _use_pretrained(self, state: dict[str, Any]) -> None:
+        """Rebuild the network and scaler of a finished pretraining."""
+        self.network = self.build_network(state["architecture"], self.horizon).to(self.device)
+        self.network.load_state_dict(state["network"])
+        self.scaler = Scaler(**state["scaler"])
+        self.log["parameters"] = sum(p.numel() for p in self.network.parameters())
+
+    # -- fine-tuning ---------------------------------------------------------------------
+    def _load_zero_shot(self, sources: np.ndarray) -> None:
+        """Load the zero-shot network to fine-tune, and check that it belongs to this run."""
         import torch
 
+        if self.group.zero_shot_dir is None:
+            raise FileNotFoundError(
+                f"{self.group.name} fine-tunes the zero-shot {type(self).__name__} with horizon {self.horizon}, but "
+                "none was found. Tune or fit that zero-shot group first, or set model.zero_shot_checkpoint_dir."
+            )
+        path = Path(self.group.zero_shot_dir) / "pretrained.pt"
+        if not path.exists():
+            raise FileNotFoundError(f"{path} does not exist: the zero-shot fit has not finished")
+        state = torch.load(path, map_location=self.device, weights_only=True)
+        if state["model"] != type(self).__name__ or state["horizon"] != self.horizon:
+            raise ValueError(f"{path} holds {state['model']} with horizon {state['horizon']}")
+        if state["data"] != fingerprint(sources):
+            # For example a tuning checkpoint, trained on a subset of the buildings, in a full run
+            raise ValueError(f"{path} was pretrained on other source data than this run's")
+        self._use_pretrained(state)
+        self.zero_shot_signature = state["signature"]
+
+    def _finetune(self, targets: np.ndarray, work_dir: Path) -> None:
+        """Fine-tune one copy of the network per target building, or load them if this was already done."""
         hp = self._hyperparameters(FINETUNE_DEFAULTS)
-        seed = int(hp["seed"])
-        sig = signature({"pretrained": self.pretrained_signature, "training": hp, "data": fingerprint(targets)})
-        seed_everything(seed)
-        finished, state_path = work_dir / "finetuned.pt", work_dir / "finetune_state.pt"
-        done = load_state(finished, sig, self.device)
-        if done is not None:
-            print(f"[windowed_training] fine-tuning already finished: {finished}", flush=True)
-            self.stacked = done["params"]
-            self.log["finetune"] = done["log"]
-            return
+        sig = signature({"pretrained": self.zero_shot_signature, "training": hp, "data": fingerprint(targets)})
+        seed_everything(hp["seed"])
+        finished_path = work_dir / "finetuned.pt"
+        finished = load_state(finished_path, sig, self.device)
+        if finished is None:
+            state_path = work_dir / "finetune_state.pt"
+            params, log = self._train_on_targets(targets, hp, state_path, sig)
+            finished = {"signature": sig, "params": params, "log": log}
+            save_atomic(finished, finished_path)
+            state_path.unlink(missing_ok=True)
+        else:
+            print(f"[finetune] already finished: {finished_path}", flush=True)
+        self.stacked = finished["params"]
+        self.log["finetune"] = finished["log"]
+
+    def _train_on_targets(self, targets, hp, state_path: Path, sig: str):
+        """Run the training loop of all copies; returns their best parameters and the log."""
+        import torch
+
         begin = time.time()
-        copies, horizon, length = targets.shape[1], self.horizon, LOOKBACK + self.horizon
-        series = torch.tensor(targets).to(self.device).transpose(0, 1).contiguous()
-        building = torch.arange(copies, device=self.device)[:, None, None]
-        offsets = torch.arange(length, device=self.device)
+        copies, device = targets.shape[1], self.device
+        length = LOOKBACK + self.horizon
+        series = series_on_device(targets, device)
 
         # Training windows end before the held-out rows; held-out windows forecast only those rows.
-        split = targets.shape[0] - int(hp["holdout_rows"])
-        n_starts = split - length + 1
+        first_held_row = targets.shape[0] - hp["holdout_rows"]
+        n_starts = first_held_row - length + 1
         if n_starts < 1:
             raise ValueError(f"{targets.shape[0]} target rows are too few to hold out {hp['holdout_rows']}")
-        first, last = split - LOOKBACK, targets.shape[0] - length
-        eval_starts = torch.linspace(first, last, int(hp["holdout_windows"]), device=self.device).round().long()
-        eval_windows = series[building, (eval_starts[:, None] + offsets).expand(copies, -1, -1)]
+        held_starts = torch.linspace(
+            first_held_row - LOOKBACK, targets.shape[0] - length, hp["holdout_windows"], device=device
+        )
+        held_windows = windows_of_every_building(series, held_starts.round().long(), length)
 
-        params = {
-            k: v.detach().unsqueeze(0).repeat(copies, *[1] * v.dim()).requires_grad_()
-            for k, v in self.network.named_parameters()
-        }
+        params = {}
+        for name, value in self.network.named_parameters():
+            one_per_copy = value.detach().unsqueeze(0).repeat(copies, *[1] * value.dim())
+            params[name] = one_per_copy.requires_grad_()
         optimizer = torch.optim.AdamW(params.values(), lr=hp["learning_rate"], weight_decay=hp["weight_decay"])
-        limit = int(hp["max_windows_per_pass"])
-        best = self._eval_stacked(params, eval_windows, limit)
-        initial = best.clone()
-        best_params = {k: v.detach().clone() for k, v in params.items()}
-        # Each copy has its own early stopping, so its result does not depend on which others are in the run.
-        stale = torch.zeros(copies, dtype=torch.long, device=self.device)
-        start_step, history, elapsed = 0, [[0, float(best.mean())]], 0.0
-        state = load_state(state_path, sig, self.device)
+
+        before = self._eval_copies(params, held_windows)
+        run = {
+            "step": 0,
+            "best": before,  # per copy, as is `stale`: every copy has its own early stopping
+            "best_params": copy_tensors(params),
+            "stale": torch.zeros(copies, dtype=torch.long, device=device),
+            "history": [[0, float(before.mean())]],
+            "elapsed": 0.0,
+        }
+        state = load_state(state_path, sig, device)
         if state is not None:
             with torch.no_grad():
-                for k, v in params.items():
-                    v.copy_(state["params"][k])
+                for name, value in params.items():
+                    value.copy_(state["params"][name])
             optimizer.load_state_dict(state["optimizer"])
-            best, best_params, stale = state["best"], state["best_params"], state["stale"]
-            start_step, history, elapsed = state["step"], state["history"], state["elapsed"]
-            print(f"[windowed_training] resuming fine-tuning at step {start_step}", flush=True)
+            run = state["run"]
+            print(f"[finetune] resuming at step {run['step']}", flush=True)
+        earlier = run["elapsed"]
 
-        total, every, batch = int(hp["max_steps"]), int(hp["eval_every"]), int(hp["batch_size"])
-        chunk = max(1, limit // batch)
-        step, saved = start_step, time.time()
-        while step < total and bool((stale < hp["patience"]).any()):
+        saved = time.time()
+        while run["step"] < hp["max_steps"] and bool((run["stale"] < hp["patience"]).any()):
             # All buildings use the same start times, so the draw does not depend on the sharding.
-            generator = step_generator(seed, step, self.device)
-            starts = torch.randint(n_starts, (batch, 1), generator=generator, device=self.device)
-            window = series[building, starts + offsets]
-            for g in optimizer.param_groups:
-                g["lr"] = hp["learning_rate"] * learning_rate_factor(step, int(hp["warmup_steps"]), total)
-            optimizer.zero_grad(set_to_none=True)
-            # The copies share no parameters, so backward passes over subsets of copies add up exactly.
-            for i in range(0, copies, chunk):
-                part = {k: v[i : i + chunk] for k, v in params.items()}
-                lookback, covariates, change = split_window(window[i : i + chunk], horizon)
-                output = stacked_forward(self.network, part, *self.scaler.features(lookback, covariates))
-                loss = elementwise_loss(output - change / self.scaler.delta, hp["loss"]).mean(dim=(1, 2)).sum()
-                loss.backward()
-            # Clip the gradient norm of each copy separately.
-            norm = sum(p.grad.flatten(1).square().sum(1) for p in params.values()).sqrt()
-            scale = (hp["grad_clip"] / (norm + 1e-6)).clamp_max(1.0)
-            for p in params.values():
-                p.grad.mul_(scale.view(-1, *[1] * (p.dim() - 1)))
-            optimizer.step()
-            step += 1
-            if step % every == 0 or step == total:
-                mae = self._eval_stacked(params, eval_windows, limit)
-                improved = (mae < best) & (stale < hp["patience"])
-                best = torch.where(improved, mae, best)
-                for k, v in params.items():
-                    best_params[k][improved] = v.detach()[improved]
-                stale = torch.where(improved, 0, stale + 1)
-                history.append([step, float(best.mean())])
-                print(
-                    f"[finetune] step {step}/{total} held-out MAE now {float(mae.mean()):.4f}, best per building "
-                    f"{float(best.mean()):.4f}, before {float(initial.mean()):.4f} K; {int(improved.sum())}/{copies} "
-                    f"improved; {time.time() - begin:.0f}s",
-                    flush=True,
-                )
-                if time.time() - saved >= self.checkpoint_seconds:
-                    save_atomic(
-                        {
-                            "signature": sig,
-                            "params": {k: v.detach() for k, v in params.items()},
-                            "optimizer": optimizer.state_dict(),
-                            "best": best,
-                            "best_params": best_params,
-                            "stale": stale,
-                            "step": step,
-                            "history": history,
-                            "elapsed": elapsed + time.time() - begin,
-                        },
-                        state_path,
-                    )
-                    saved = time.time()
-        self.stacked = best_params
-        log = {
-            "seconds": elapsed + time.time() - begin,
-            "steps": step,
-            "copies": copies,
-            "heldout_mae_before": float(initial.mean()),
-            "heldout_mae_after": float(best.mean()),
-            "history": history,
-        }
-        self.log["finetune"] = log
-        save_atomic({"signature": sig, "params": best_params, "log": log}, finished)
-        state_path.unlink(missing_ok=True)
+            generator = step_generator(hp["seed"], run["step"], device)
+            starts = torch.randint(n_starts, (hp["batch_size"],), generator=generator, device=device)
+            set_learning_rate(optimizer, run["step"], hp)
+            self._finetune_step(params, windows_of_every_building(series, starts, length), optimizer, hp["grad_clip"])
+            run["step"] += 1
+            if run["step"] % hp["eval_every"] != 0 and run["step"] != hp["max_steps"]:
+                continue
 
-    def _eval_stacked(self, params, windows, limit: int):
+            mae = self._eval_copies(params, held_windows)
+            improved = (mae < run["best"]) & (run["stale"] < hp["patience"])
+            run["best"] = torch.where(improved, mae, run["best"])
+            run["stale"] = torch.where(improved, 0, run["stale"] + 1)
+            for name, value in params.items():
+                run["best_params"][name][improved] = value.detach()[improved]
+            run["history"].append([run["step"], float(run["best"].mean())])
+            run["elapsed"] = earlier + time.time() - begin
+            print(
+                f"[finetune] step {run['step']}/{hp['max_steps']} held-out MAE now {float(mae.mean()):.4f}, "
+                f"best per building {float(run['best'].mean()):.4f}, before {float(before.mean()):.4f} K; "
+                f"{int(improved.sum())}/{copies} improved; {run['elapsed']:.0f}s",
+                flush=True,
+            )
+            if time.time() - saved >= self.checkpoint_seconds:
+                state = {"params": copy_tensors(params), "optimizer": optimizer.state_dict(), "run": run}
+                save_atomic({"signature": sig, **state}, state_path)
+                saved = time.time()
+
+        log = {
+            "seconds": run["elapsed"],
+            "steps": run["step"],
+            "copies": copies,
+            "heldout_mae_before": float(before.mean()),
+            "heldout_mae_after": float(run["best"].mean()),
+            "history": run["history"],
+        }
+        return run["best_params"], log
+
+    def _finetune_step(self, params, windows, optimizer, grad_clip: float) -> None:
+        """Take one optimizer step for every copy, each on its own `windows` (copies, batch, length, 5)."""
+        optimizer.zero_grad(set_to_none=True)
+        # The copies share no parameters, so backward passes over subsets of the copies add up.
+        for part, window in split_copies(params, windows):
+            lookback, covariates, change = split_window(window, self.horizon)
+            output = stacked_forward(self.network, part, *self.scaler.features(lookback, covariates))
+            loss_per_copy = (output - change / self.scaler.delta).abs().mean(dim=(1, 2))
+            loss_per_copy.sum().backward()
+
+        # Clip the gradient norm of each copy separately.
+        squared_norm = sum(p.grad.flatten(1).square().sum(1) for p in params.values())
+        scale = (grad_clip / (squared_norm.sqrt() + 1e-6)).clamp_max(1.0)
+        for p in params.values():
+            p.grad.mul_(scale.view(-1, *[1] * (p.dim() - 1)))
+        optimizer.step()
+
+    def _eval_copies(self, params, windows):
         """Return each copy's MAE in K on its own `windows` (copies, n, length, 5)."""
         import torch
 
-        chunk = max(1, limit // windows.shape[1])
-        parts = []
+        errors = []
         with torch.no_grad():
-            for i in range(0, windows.shape[0], chunk):
-                part = {k: v[i : i + chunk] for k, v in params.items()}
-                lookback, covariates, change = split_window(windows[i : i + chunk], self.horizon)
+            for part, window in split_copies(params, windows):
+                lookback, covariates, change = split_window(window, self.horizon)
                 output = stacked_forward(self.network, part, *self.scaler.features(lookback, covariates))
-                parts.append((output * self.scaler.delta - change).abs().mean(dim=(1, 2)))
-        return torch.cat(parts)
+                errors.append((output * self.scaler.delta - change).abs().mean(dim=(1, 2)))
+        return torch.cat(errors)
 
-    # -- predict -------------------------------------------------------------------------
+    # -- prediction ----------------------------------------------------------------------
     def predict(self, lookback, covariates, buildings) -> np.ndarray:
         r"""Forecast the indoor temperature.
 
@@ -627,39 +685,44 @@ class WindowedNeuralModel:
         ndarray of shape (w, horizon, b), float32
             Indoor temperature in K.
         """
+        self.network.eval()
+        n_windows, _, n_buildings, _ = lookback.shape
+        if self.stacked is not None:
+            result = np.empty((n_windows, self.horizon, n_buildings), dtype=np.float32)
+            for j, building in enumerate(buildings):
+                self._load_copy(int(building))
+                known = None if covariates is None else covariates[:, :, j]
+                result[:, :, j] = self._predict_windows(lookback[:, :, j], known)
+            return result
+
+        # One network for all buildings: treat every (window, building) as a window of its own.
+        n = n_windows * n_buildings
+        lookback = lookback.transpose(0, 2, 1, 3).reshape(n, LOOKBACK, -1)
+        if covariates is not None:
+            covariates = covariates.transpose(0, 2, 1, 3).reshape(n, self.horizon, -1)
+        forecast = self._predict_windows(lookback, covariates)
+        return forecast.reshape(n_windows, n_buildings, self.horizon).transpose(0, 2, 1)
+
+    def _load_copy(self, building: int) -> None:
+        """Put one building's fine-tuned parameters into the network."""
         import torch
 
-        w, _, b, _ = lookback.shape
-        result = np.empty((w, self.horizon, b), dtype=np.float32)
-        if self.horizon == 1:
-            covariates = None
-        self.network.eval()
-        if self.stacked is None:
-            x = np.ascontiguousarray(lookback.transpose(0, 2, 1, 3)).reshape(w * b, LOOKBACK, -1)
-            z = None
-            if covariates is not None:
-                z = np.ascontiguousarray(covariates.transpose(0, 2, 1, 3)).reshape(w * b, self.horizon, -1)
-            result[:] = self._predict_flat(x, z).reshape(w, b, self.horizon).transpose(0, 2, 1)
-            return result
-        for j, building in enumerate(np.asarray(buildings)):
-            with torch.no_grad():
-                for k, p in self.network.named_parameters():
-                    p.copy_(self.stacked[k][int(building)])
-            z = None if covariates is None else covariates[:, :, j]
-            result[:, :, j] = self._predict_flat(lookback[:, :, j], z)
-        return result
+        with torch.no_grad():
+            for name, value in self.network.named_parameters():
+                value.copy_(self.stacked[name][building])
 
-    def _predict_flat(self, lookback: np.ndarray, covariates: np.ndarray | None) -> np.ndarray:
+    def _predict_windows(self, lookback: np.ndarray, covariates: np.ndarray | None) -> np.ndarray:
         """Forecast (n, 96, 5) windows with the current network; returns (n, horizon)."""
         import torch
 
-        parts = []
+        forecasts = []
         with torch.no_grad():
-            for i in range(0, lookback.shape[0], self.predict_batch):
-                x = torch.tensor(lookback[i : i + self.predict_batch], dtype=torch.float32).to(self.device)
-                z = None
+            for start in range(0, len(lookback), self.predict_batch):
+                batch = slice(start, start + self.predict_batch)
+                past = torch.tensor(lookback[batch], dtype=torch.float32).to(self.device)
+                known = None
                 if covariates is not None:
-                    z = torch.tensor(covariates[i : i + self.predict_batch], dtype=torch.float32).to(self.device)
-                change = self.network(*self.scaler.features(x, z)) * self.scaler.delta
-                parts.append((x[:, -1:, TARGET_CHANNEL] + change).cpu().numpy())
-        return np.concatenate(parts)
+                    known = torch.tensor(covariates[batch], dtype=torch.float32).to(self.device)
+                change = self.network(*self.scaler.features(past, known)) * self.scaler.delta
+                forecasts.append((past[:, -1:, TARGET_CHANNEL] + change).cpu().numpy())
+        return np.concatenate(forecasts)

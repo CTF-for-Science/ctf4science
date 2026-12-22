@@ -13,7 +13,7 @@ requeued job continues where it stopped.
 
 Command-line options of ``run.py`` (read by `run_test`)::
 
-    run.py CONFIG [--split {test,validation}] [--allow-test] [--subset] [--run-id ID] [--restart]
+    run.py CONFIG [--split {test,validation}] [--allow-test] [--subset] [--run-id ID]
                   [--stage {all,fit,predict}] [--shard I/N] [--merge N]
 """
 
@@ -27,7 +27,6 @@ import json
 import os
 import re
 import resource
-import shutil
 import sys
 import tempfile
 import time
@@ -68,6 +67,8 @@ DEFAULT_PREDICT_WINDOWS = 512
 DEFAULT_PREDICT_BUILDINGS = 16
 DEFAULT_VALIDATION_STRIDE = 25
 DEFAULT_VALIDATION_ROWS = 2688
+# Strides for which run_profile estimates the prediction time of the test year
+PROFILE_STRIDES = (1, 7, 35)
 
 # Scripts whose command line belongs to this module when a run function gets no explicit `argv`
 _ENTRY_SCRIPTS = ("run.py", "run_opt.py", "run_profile.py")
@@ -174,8 +175,17 @@ def _load_run_config(config_path: str | Path) -> dict[str, Any]:
     return config
 
 
+def _folder_name(value: Any, setting: str) -> str:
+    r"""Return a setting that names a results folder; reject anything that could lead to another folder."""
+    name = str(value)
+    if not re.fullmatch(r"\w[\w.+ -]*", name):
+        raise ValueError(f"{setting} {name!r} is not usable as a folder name")
+    return name
+
+
 def _model_root(config: dict[str, Any]) -> Path:
-    return top_dir / "results" / config["dataset"]["name"] / str(config["model"]["name"])
+    dataset_name = _folder_name(config["dataset"]["name"], "dataset.name")
+    return top_dir / "results" / dataset_name / _folder_name(config["model"]["name"], "model.name")
 
 
 def _argv(argv: Sequence[str] | None) -> list[str]:
@@ -261,7 +271,21 @@ def _shard_columns(n_columns: int, shard: tuple[int, int]) -> np.ndarray:
     return np.array_split(np.arange(n_columns), count)[index]
 
 
-def _load_group_data(task: _Task, pair_ids: list[int], need_eval: bool = True):
+def _full_run_stride(config: dict[str, Any], dataset_config: dict[str, Any]) -> int:
+    r"""Return the stride of a full run: the dataset's, or ``model.test_stride`` for a model too slow for that.
+
+    ``test_stride`` must be a multiple of the dataset's stride: the model then
+    forecasts a subset of the windows of all other models, and their scores
+    can be compared on that subset (see `ctf4science.windowed_rescore`).
+    """
+    dataset_stride = dataset_config["evaluation_params"]["stride"]
+    stride = _positive_int(config["model"], "test_stride", dataset_stride)
+    if stride % dataset_stride != 0:
+        raise ValueError(f"model.test_stride must be a multiple of the dataset's stride {dataset_stride}, got {stride}")
+    return stride
+
+
+def _load_group_data(task: _Task, pair_ids: list[int], need_eval: bool = True, need_train: bool = True):
     r"""Load the training data and the evaluation sets of one fit group.
 
     Returns
@@ -269,6 +293,7 @@ def _load_group_data(task: _Task, pair_ids: list[int], need_eval: bool = True):
     train_data : list of ndarray
         As passed to ``fit``. With shards, the targets of few-shot groups are
         limited to the shard's buildings; the sources are always complete.
+        With ``need_train=False``, the test split leaves this list empty.
     eval_sets : list of _EvalSet
         Limited to the shard's buildings; empty if `need_eval` is False.
     """
@@ -279,6 +304,8 @@ def _load_group_data(task: _Task, pair_ids: list[int], need_eval: bool = True):
     building_ids = load_building_ids(name)
     n_val_rows = task.model_config.get("n_val_rows", DEFAULT_VALIDATION_ROWS)
     train_data: list[np.ndarray] | None = None
+    if task.split == "test" and not need_train:
+        train_data = []
     eval_sets: dict[str, _EvalSet] = {}
 
     for pair_id in pair_ids:
@@ -362,8 +389,8 @@ def _load_group_data(task: _Task, pair_ids: list[int], need_eval: bool = True):
 # ---------------------------------------------------------------------------
 # Run directory, fingerprint
 # ---------------------------------------------------------------------------
-def _fingerprint(task: _Task, group_name: str) -> dict[str, Any]:
-    r"""Describe everything that finished chunks and checkpoints depend on."""
+def _data_files(task: _Task, group_name: str) -> dict[str, list[int]]:
+    r"""Return size and modification time of the data files that a fit group reads."""
     data_dir = top_dir / "data" / task.dataset_name
     pairs = [p for p in task.dataset_config["pairs"] if "horizon" in p and _group_name(p) == group_name]
     names = set()
@@ -381,6 +408,11 @@ def _fingerprint(task: _Task, group_name: str) -> dict[str, Any]:
         path = data_dir / name
         if path.exists():
             files[name] = [path.stat().st_size, path.stat().st_mtime_ns]
+    return files
+
+
+def _fingerprint(task: _Task, group_name: str) -> dict[str, Any]:
+    r"""Describe everything that finished chunks and checkpoints depend on."""
     model = {k: v for k, v in task.model_config.items() if k not in _NOT_IN_FINGERPRINT}
     source = Path(inspect.getfile(task.model_class))
     return {
@@ -389,34 +421,30 @@ def _fingerprint(task: _Task, group_name: str) -> dict[str, Any]:
         "subset": task.subset,
         "stride": task.stride,
         "evaluation_params": task.dataset_config["evaluation_params"],
-        "files": files,
+        "files": _data_files(task, group_name),
         "code": hashlib.sha256(source.read_bytes()).hexdigest()[:16],
     }
 
 
-def _check_fingerprint(task: _Task, group_dir: Path, group_name: str, restart: bool) -> None:
+def _check_fingerprint(task: _Task, group_dir: Path, group_name: str) -> None:
     r"""Make sure that existing results in `group_dir` belong to this configuration.
 
-    A mismatch clears the directory in a tuning run and is an error otherwise,
-    except that a full run only warns when the model's code has changed.
+    A mismatch is an error, and nothing is deleted. The one exception is a
+    full run whose model code has changed, for example in a comment: it only
+    warns, so that a requeued job can finish.
     """
     path = group_dir / "fingerprint.json"
     current = _fingerprint(task, group_name)
-    if restart and group_dir.exists():
-        shutil.rmtree(group_dir)
     if path.exists():
         stored = json.loads(path.read_text())
         changed = [k for k in current if current[k] != stored.get(k)]
-        if changed and task.split == "tuning":
-            print(f"{group_name}: {', '.join(changed)} changed since the last run; starting over")
-            shutil.rmtree(group_dir)
-        elif changed == ["code"]:
+        if changed == ["code"] and task.split != "tuning":
             print(f"WARNING: {group_name}: the model code changed since this run was started", flush=True)
-            return
         elif changed:
+            new_name = "model.batch_id" if task.split == "tuning" else "--run-id"
             raise ValueError(
-                f"{group_dir} holds results of another configuration (changed: {', '.join(changed)}). "
-                f"Use a new --run-id, or --restart to discard them."
+                f"{group_dir} holds results of other settings, data or code (changed: {', '.join(changed)}). "
+                f"Nothing was deleted; use a new {new_name}."
             )
     if not path.exists():
         _write_atomic(path, json.dumps(current, indent=1).encode())
@@ -517,14 +545,35 @@ def _predict_chunk(
     return [prediction.astype(np.float32, copy=False) for prediction in predictions]
 
 
+# File names made by _chunk_path
+_CHUNK_NAME = re.compile(r"w\d+-\d+_b\d+-\d+\.npy")
+
+
 def _chunk_path(shard_dir: Path, eval_set: _EvalSet, windows, buildings) -> Path:
     name = f"w{windows[0]:06d}-{windows[1]:06d}_b{buildings[0]:04d}-{buildings[1]:04d}.npy"
     return shard_dir / "predictions" / eval_set.key / name
 
 
-def _score_set(task: _Task, eval_set: _EvalSet, params: dict[str, int], shard_dir: Path, grid) -> dict[str, np.ndarray]:
-    r"""Sum the errors of all chunks of an evaluation set, per building of the shard."""
-    window_chunks, building_chunks = grid
+def _chunk_grid(task: _Task, eval_set: _EvalSet, params: dict[str, int]) -> tuple[list, list]:
+    r"""Return the window ranges and the building ranges into which an evaluation set is divided."""
+    n_windows = len(_window_starts(eval_set.series.shape[0], **params))
+    if n_windows == 0:
+        raise ValueError(f"The {task.split} series {eval_set.key} is shorter than lookback + horizon")
+    window_size = _positive_int(task.model_config, "predict_windows", DEFAULT_PREDICT_WINDOWS)
+    building_size = _positive_int(task.model_config, "predict_buildings", DEFAULT_PREDICT_BUILDINGS)
+    return _chunks(n_windows, window_size), _chunks(eval_set.series.shape[1], building_size)
+
+
+def _score_set(
+    task: _Task, eval_set: _EvalSet, params: dict[str, int], shard_dir: Path, keep_every: int = 1
+) -> dict[str, np.ndarray]:
+    r"""Sum the errors of all chunks of an evaluation set, per building of the shard.
+
+    With ``keep_every=k`` only every k-th window counts, for the model and for
+    persistence alike. These are the windows of a k times larger stride. One
+    chunk is in memory at a time.
+    """
+    window_chunks, building_chunks = _chunk_grid(task, eval_set, params)
     target = eval_set.series[:, :, task.dataset_config["evaluation_params"]["target_channel"]]
     parts = []
     for buildings in building_chunks:
@@ -533,8 +582,14 @@ def _score_set(task: _Task, eval_set: _EvalSet, params: dict[str, int], shard_di
         last = _forecast_windows(columns, **params, part="lookback")[:, -1]
         total: dict[str, np.ndarray] | None = None
         for windows in window_chunks:
-            prediction = np.load(_chunk_path(shard_dir, eval_set, windows, buildings))
-            sums = windowed_error_sums(truth[slice(*windows)], prediction, last[slice(*windows)])
+            # First window of this chunk whose index is a multiple of keep_every
+            first = windows[0] + (-windows[0]) % keep_every
+            if first >= windows[1]:
+                continue
+            kept = slice(first, windows[1], keep_every)
+            saved = np.load(_chunk_path(shard_dir, eval_set, windows, buildings), mmap_mode="r")
+            prediction = np.array(saved[first - windows[0] :: keep_every])
+            sums = windowed_error_sums(truth[kept], prediction, last[kept])
             sums["nonfinite"] = (~np.isfinite(prediction)).sum(axis=(0, 1))
             total = sums if total is None else {k: total[k] + sums[k] for k in total}
         assert total is not None
@@ -551,11 +606,11 @@ def _metrics(sums: dict[str, np.ndarray], metrics: list[str]) -> dict[str, float
     return {k: float(np.clip(v, LOWER_IS_BETTER_SCORE_MIN, LOWER_IS_BETTER_SCORE_MAX)) for k, v in scores.items()}
 
 
-def _run_group(task: _Task, name: str, pair_ids: list[int], stage: str = "all", restart: bool = False) -> None:
+def _run_group(task: _Task, name: str, pair_ids: list[int], stage: str = "all") -> None:
     r"""Fit a group and predict and score one shard of its buildings, skipping whatever is already on disk."""
     index, count = task.shard
     group_dir = task.root / name
-    _check_fingerprint(task, group_dir, name, restart)
+    _check_fingerprint(task, group_dir, name)
     shard_dir = group_dir / f"shard_{index}of{count}"
     few_shot = name.startswith("fs_")
     # All shards of a zero-shot group share one model; a few-shot model is fitted to the shard's own targets
@@ -581,19 +636,7 @@ def _run_group(task: _Task, name: str, pair_ids: list[int], stage: str = "all", 
         zero_shot_dir=_zero_shot_dir(task, name),
     )
 
-    grids = {}
-    for eval_set in eval_sets:
-        n_windows = len(_window_starts(eval_set.series.shape[0], **params))
-        if n_windows == 0:
-            raise ValueError(f"{name}: the {task.split} series is shorter than lookback + horizon")
-        grid = (
-            _chunks(n_windows, _positive_int(task.model_config, "predict_windows", DEFAULT_PREDICT_WINDOWS)),
-            _chunks(
-                eval_set.series.shape[1],
-                _positive_int(task.model_config, "predict_buildings", DEFAULT_PREDICT_BUILDINGS),
-            ),
-        )
-        grids[eval_set.key] = grid
+    grids = {eval_set.key: _chunk_grid(task, eval_set, params) for eval_set in eval_sets}
 
     work = []  # calls of predict: (evaluation sets whose chunk is missing, windows, buildings)
     for sets in _call_groups(task.model_class, eval_sets):
@@ -627,7 +670,7 @@ def _run_group(task: _Task, name: str, pair_ids: list[int], stage: str = "all", 
                 print(f"{name}: {i}/{len(work)} calls of predict in {time.perf_counter() - start:.1f} s", flush=True)
 
     for eval_set in eval_sets:
-        sums = _score_set(task, eval_set, params, shard_dir, grids[eval_set.key])
+        sums = _score_set(task, eval_set, params, shard_dir)
         sums["building_id"] = np.array(eval_set.building_ids)
         for pair_id in eval_set.pair_ids:
             _write_arrays(shard_dir / f"errors_pair{pair_id}.npz", **sums)
@@ -679,7 +722,6 @@ def _test_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stage", choices=["all", "fit", "predict"], default="all")
     parser.add_argument("--shard", type=_parse_shard, default=(0, 1), metavar="I/N", help="run building shard I of N")
     parser.add_argument("--merge", type=int, metavar="N", help="only combine the results of N finished shards")
-    parser.add_argument("--restart", action="store_true", help="discard earlier results of this run")
     return parser
 
 
@@ -690,6 +732,9 @@ def run_test(config_path: str | Path, ModelClass: type, argv: Sequence[str] | No
     ``pair{id}/evaluation_results.yaml``, ``config.yaml`` and
     ``per_building.csv``; per fit group the checkpoint and the predictions.
     A run that is started again with the same run ID continues.
+
+    The windows have the dataset's stride, or ``model.test_stride`` if the
+    config sets it (a multiple of the dataset's stride), on both splits.
 
     Parameters
     ----------
@@ -719,7 +764,7 @@ def run_test(config_path: str | Path, ModelClass: type, argv: Sequence[str] | No
     config = _load_run_config(config_path)
     dataset_name = config["dataset"]["name"]
     dataset_config = get_config(dataset_name)
-    root = _model_root(config) / (args.run_id or args.split)
+    root = _model_root(config) / _folder_name(args.run_id or args.split, "--run-id")
     task = _Task(
         config=config,
         dataset_config=dataset_config,
@@ -727,14 +772,14 @@ def run_test(config_path: str | Path, ModelClass: type, argv: Sequence[str] | No
         model_class=ModelClass,
         split=args.split,
         root=root,
-        stride=dataset_config["evaluation_params"]["stride"],
+        stride=_full_run_stride(config, dataset_config),
         subset=args.subset,
         shard=args.shard,
     )
     groups, source = _plan(task, parse_pair_ids(config["dataset"]))
     if args.merge is None:
         for name, pair_ids in groups:
-            _run_group(task, name, pair_ids, args.stage, args.restart)
+            _run_group(task, name, pair_ids, args.stage)
         if args.stage == "fit" or args.shard[1] > 1:
             return root
     results: dict[int, dict[str, float]] = {}
@@ -743,26 +788,39 @@ def run_test(config_path: str | Path, ModelClass: type, argv: Sequence[str] | No
         results |= _merge_group(task, name, pair_ids, args.merge or 1)
         group_of |= dict.fromkeys(pair_ids, name)
     for pair_id, from_pair in source.items():
-        _save_pair(task, pair_id, from_pair, group_of[from_pair], results[from_pair])
+        _save_pair(task, pair_id, from_pair, group_of[from_pair], results[from_pair], args.merge or 1)
     return root
 
 
-def _save_pair(task: _Task, pair_id: int, from_pair: int, group_name: str, scores: dict[str, float]) -> None:
+def _per_building_csv(sums: dict[str, np.ndarray]) -> bytes:
+    r"""Return the MAE and RMSE of every building, and the MAE of persistence, as a CSV file."""
+    mae = sums["abs_error"] / sums["count"]
+    rmse = np.sqrt(sums["squared_error"] / sums["count"])
+    persistence = sums["persistence_abs_error"] / sums["count"]
+    lines = ["building_id,mae,rmse,persistence_mae"]
+    lines += [f"{b},{m:.8g},{r:.8g},{p:.8g}" for b, m, r, p in zip(sums["building_id"], mae, rmse, persistence)]
+    return ("\n".join(lines) + "\n").encode()
+
+
+def _save_pair(
+    task: _Task, pair_id: int, from_pair: int, group_name: str, scores: dict[str, float], n_shards: int
+) -> None:
     r"""Write the scores of one pair, overall and per building."""
     pair_dir = task.root / f"pair{pair_id}"
     config = copy.deepcopy(task.config)
-    config["run"] = {"split": task.split, "stride": task.stride, "subset": task.subset, "group": group_name}
+    config["run"] = {
+        "split": task.split,
+        "stride": task.stride,
+        "subset": task.subset,
+        "group": group_name,
+        "shards": n_shards,
+    }
     if from_pair != pair_id:
         config["run"]["scores_copied_from_pair"] = from_pair
     _write_yaml(pair_dir / "config.yaml", config)
     _write_yaml(pair_dir / "evaluation_results.yaml", scores)
     with np.load(task.root / group_name / f"errors_pair{from_pair}.npz") as sums:
-        mae = sums["abs_error"] / sums["count"]
-        rmse = np.sqrt(sums["squared_error"] / sums["count"])
-        persistence = sums["persistence_abs_error"] / sums["count"]
-        lines = ["building_id,mae,rmse,persistence_mae"]
-        lines += [f"{b},{m:.8g},{r:.8g},{p:.8g}" for b, m, r, p in zip(sums["building_id"], mae, rmse, persistence)]
-    _write_atomic(pair_dir / "per_building.csv", ("\n".join(lines) + "\n").encode())
+        _write_atomic(pair_dir / "per_building.csv", _per_building_csv(sums))
     print(f"pair {pair_id}: " + ", ".join(f"{k}={v:.6g}" for k, v in scores.items()), flush=True)
 
 
@@ -793,7 +851,7 @@ def run_validation(config_path: str | Path, ModelClass: type) -> dict[str, Any]:
     """
     caller_dir = Path(sys._getframe(1).f_code.co_filename).resolve().parent
     config = _load_run_config(config_path)
-    batch_id = str(config["model"].get("batch_id", "manual"))
+    batch_id = _folder_name(config["model"].get("batch_id", "manual"), "model.batch_id")
     task = _tuning_task(config, ModelClass, _model_root(config) / "validation" / batch_id)
     pair_ids = parse_pair_ids(config["dataset"])
     groups, source = _plan(task, pair_ids)
@@ -809,9 +867,32 @@ def run_validation(config_path: str | Path, ModelClass: type) -> dict[str, Any]:
     }
     _write_yaml(caller_dir / f"results_{batch_id}.yaml", content)
     for name, _ in groups:
-        # The scores are saved; predictions of a tuning trial are not needed again
-        shutil.rmtree(task.root / name / "shard_0of1", ignore_errors=True)
+        _delete_trial_predictions(task, name)
     return content
+
+
+def _delete_trial_predictions(task: _Task, group_name: str) -> None:
+    r"""Delete the saved predictions of a finished tuning trial; its scores and checkpoint stay.
+
+    Only the prediction files written by `_run_group` are deleted, one by one,
+    and only if they really lie in the trial's own folder below
+    ``validation/``. Folders go only when empty.
+    """
+    if task.split != "tuning":
+        raise ValueError(f"Only tuning trials have temporary predictions, not the {task.split} split")
+    trial_dir = _model_root(task.config).resolve() / "validation" / task.root.name
+    predictions_dir = task.root / group_name / "shard_0of1" / "predictions"
+    if predictions_dir.resolve() != trial_dir / group_name / "shard_0of1" / "predictions":
+        raise ValueError(f"{predictions_dir} is not in the folder of its tuning trial, {trial_dir}")
+    for set_dir in predictions_dir.iterdir():
+        if set_dir.is_symlink() or not set_dir.is_dir():
+            continue
+        for path in set_dir.iterdir():
+            if _CHUNK_NAME.fullmatch(path.name):
+                path.unlink()
+        # A folder that still holds something else is left alone
+        with contextlib.suppress(OSError):
+            set_dir.rmdir()
 
 
 def _tuning_task(config: dict[str, Any], model_class: type, root: Path) -> _Task:
@@ -843,7 +924,7 @@ def run_profile(config_path: str | Path, ModelClass: type, argv: Sequence[str] |
 
     ``predict`` is timed on its second call, so one-off setup (compilation,
     weights) is reported separately. The JSON also holds linear estimates of
-    the prediction time of the full test year at strides 1 and 7, and the
+    the prediction time of the full test year at several strides, and the
     largest difference between predicting all windows at once and in two
     halves (it should be about 0).
 
@@ -927,8 +1008,9 @@ def _profile_group(task: _Task, name: str, pair_ids: list[int], n_sources: int, 
     # Cost of the full test year, assuming time proportional to windows x buildings
     pairs = [_get_windowed_pair(task.dataset_config, task.dataset_name, p) for p in pair_ids]
     shapes = task.dataset_config["metadata"]["matrix_shapes"]
+    test_stride = _full_run_stride(task.config, task.dataset_config)
     estimates = {}
-    for stride in (1, 7):
+    for stride in sorted({test_stride, *PROFILE_STRIDES}):
         n = sum(
             len(_window_starts(shapes[p["test"]][0], params["lookback"], params["horizon"], stride))
             * shapes[p["test"]][1]
@@ -949,6 +1031,7 @@ def _profile_group(task: _Task, name: str, pair_ids: list[int], n_sources: int, 
         "predict_seconds": seconds[1],
         "seconds_per_1000_forecasts": 1000 * seconds[1] / (w * b * len(sets)),
         "max_difference_when_rebatched_K": difference,
+        "test_stride": test_stride,
         "estimated_test_predict_seconds": estimates,
         "peak_memory_gb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6,
         "cpus": int(os.environ.get("SLURM_CPUS_PER_TASK", 1)),

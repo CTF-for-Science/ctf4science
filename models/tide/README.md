@@ -13,7 +13,7 @@ and lives in `ctf4science/windowed_training.py`; this folder only defines the ne
   early stopping; the validation split is never used for it.
 - **Few-shot (`fs_*`):** one copy of the zero-shot network per target building, all parameters adjusted on its Oct-Dec data. All
   copies are trained in the same steps on one GPU. The last 2 weeks of each building's training data decide when its copy
-  stops; the unchanged zero-shot network is a candidate too. The result does not depend on how buildings are sharded.
+  stops; the unchanged zero-shot network is a candidate too. Known issue: single buildings change slightly with the sharding.
 - **Scaling:** inputs are z-scored per channel with the training buildings' statistics. The output is the change from the last seen
   indoor temperature, divided by its root mean square, so an untrained network is the persistence forecast.
 - **Without future `u`:** set `future_u: false` in the zero-shot config. Fine-tuning inherits it.

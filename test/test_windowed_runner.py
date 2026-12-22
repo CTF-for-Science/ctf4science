@@ -12,6 +12,8 @@ import yaml
 from ctf4science import windowed_runner as wr
 from ctf4science.data_module import load_validation_forecast_windows
 from ctf4science.eval_module import evaluate_custom
+from ctf4science.windowed_rescore import main as rescore_main
+from ctf4science.windowed_rescore import rescore
 
 SOURCE_IDS = [f"src{i}" for i in range(4)]
 TARGET_IDS = [f"tgt{i}" for i in range(5)]
@@ -273,7 +275,68 @@ class WindowedRunnerTest(unittest.TestCase):
         # Another configuration must not reuse the chunks
         with self.assertRaisesRegex(ValueError, "changed: model"):
             self.quiet(wr.run_test, self.config("resume", 3, width=8), Dies, argv)
-        self.quiet(wr.run_test, self.config("resume", 3, width=8), Dies, [*argv, "--restart"])
+        self.assertEqual(self.scores(root, 3), self.scores(reference, 3))  # and must leave them in place
+        self.quiet(wr.run_test, self.config("resume", 3, width=8), Dies, [*argv, "--run-id", "wider"])
+
+    def test_changed_tuning_trial(self):
+        """A tuning trial with other settings under the same batch_id is refused, and its files stay."""
+        trial = self.top / "results" / "bld" / "changed" / "validation" / "manual"
+        self.quiet(wr.run_validation, self.config("changed", 3), WeatherModel)
+        (Path(__file__).parent / "results_manual.yaml").unlink()
+        before = {p: p.read_bytes() for p in trial.rglob("*") if p.is_file()}
+        self.assertIn(trial / "zs_h96" / "checkpoint" / "state.txt", before)
+        with self.assertRaisesRegex(ValueError, r"changed: model.*Nothing was deleted; use a new model.batch_id"):
+            self.quiet(wr.run_validation, self.config("changed", 3, width=8), WeatherModel)
+        self.assertEqual({p: p.read_bytes() for p in trial.rglob("*") if p.is_file()}, before)
+
+    def test_delete_trial_predictions(self):
+        """Only the trial's own prediction files are deleted, never a path that a config points to."""
+        self.quiet(wr.run_validation, self.config("tidy", [3, 9]), WeatherModel)
+        (Path(__file__).parent / "results_manual.yaml").unlink()
+        validation = self.top / "results" / "bld" / "tidy" / "validation"
+        self.assertEqual(list(validation.rglob("w*_b*.npy")), [])
+        self.assertTrue((validation / "manual" / "fs_PI_h96" / "checkpoint" / "state.txt").exists())
+        self.assertTrue((validation / "manual" / "zs_h96" / "shard_0of1" / "errors_pair3.npz").exists())
+
+        def make_chunk(folder):
+            path = folder / "sources_exact" / "w000000-000020_b0000-0002.npy"
+            path.parent.mkdir(parents=True)
+            path.write_text("keep or delete")
+            return path
+
+        config = yaml.safe_load(self.config("tidy", [3]).read_text())
+        # Another file in a predictions folder is left alone
+        own = make_chunk(validation / "t1" / "zs_h96" / "shard_0of1" / "predictions")
+        foreign = own.with_name("notes.txt")
+        foreign.write_text("mine")
+        wr._delete_trial_predictions(wr._tuning_task(config, Recorder, validation / "t1"), "zs_h96")
+        self.assertEqual((own.exists(), foreign.exists()), (False, True))
+
+        # A folder outside of the trial, given directly or through a link
+        outside = make_chunk(self.top / "elsewhere" / "t2" / "zs_h96" / "shard_0of1" / "predictions")
+        (validation / "t3").symlink_to(self.top / "elsewhere" / "t2")
+        for root in (self.top / "elsewhere" / "t2", validation / "t3", validation / ".." / ".." / "elsewhere"):
+            with self.subTest(root=root), self.assertRaisesRegex(ValueError, "not in the folder"):
+                wr._delete_trial_predictions(wr._tuning_task(config, Recorder, root), "zs_h96")
+        # A full run keeps its predictions
+        task = wr._tuning_task(config, Recorder, validation / "t1")
+        task.split = "validation"
+        with self.assertRaisesRegex(ValueError, "Only tuning trials"):
+            wr._delete_trial_predictions(task, "zs_h96")
+        self.assertTrue(outside.exists())
+
+        # Names from a config cannot lead out of the results folder
+        for name in ("../elsewhere", "/tmp", "..", "a/b", ""):
+            for settings in ({"name": name}, {"batch_id": name}):
+                path = self.config("tidy", [3])
+                config = yaml.safe_load(path.read_text())
+                config["model"] |= settings
+                path.write_text(yaml.safe_dump(config))
+                with self.subTest(**settings), self.assertRaisesRegex(ValueError, "folder name"):
+                    wr.run_validation(path, Recorder)
+            if name:
+                with self.subTest(run_id=name), self.assertRaisesRegex(ValueError, "folder name"):
+                    wr.run_test(self.config("tidy", [3]), Recorder, ["--split", "validation", "--run-id", name])
 
     def test_shards(self):
         """Shards predict disjoint buildings; merging them gives the scores of an unsharded run."""
@@ -449,6 +512,113 @@ class WindowedRunnerTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "list of 2 forecasts"):
             self.quiet(wr.run_validation, self.config("shares", [10, 12], batch_id="bad"), NotAList)
+
+    def test_test_stride(self):
+        """A model with test_stride forecasts every k-th window of the others, with all runner features."""
+
+        class Slow(WeatherModel):
+            shares_context = True
+            needs_starts = True
+            seen: list = []
+            limit = 1000
+
+            def predict(self, lookback, covariates, buildings, starts):
+                if len(type(self).seen) == type(self).limit:
+                    raise RuntimeError("preempted")
+                np.testing.assert_array_equal(starts, lookback[:, -1, 0, 0].astype(int) + 1)
+                type(self).seen.append(starts)
+                if not isinstance(covariates, list):
+                    return super().predict(lookback, covariates, buildings)
+                return [super(Slow, self).predict(lookback, c, buildings) for c in covariates]
+
+        pairs = [1, 3, 5, 10, 12]
+        fine, slow = self.config("fine", pairs), self.config("slow", pairs, test_stride=3 * 499)
+        for split, first_step, n_windows in (("test", 35_040, 24), ("validation", 32_352, 2)):
+            argv = ["--allow-test", "--split", split, "--run-id"]
+            fine_dir = self.quiet(wr.run_test, fine, WeatherModel, [*argv, f"{split}_fine"])
+            Slow.seen, Slow.limit = [], 1000
+            whole = self.quiet(wr.run_test, slow, Slow, [*argv, f"{split}_whole"])
+            starts = np.unique(np.concatenate(Slow.seen))
+            np.testing.assert_array_equal(starts[:2], [first_step + 96, first_step + 96 + 1497])
+            self.assertEqual(len(starts), n_windows)
+
+            # Interrupted in one shard, resumed, then merged
+            sharded = [*argv, f"{split}_sharded"]
+            Slow.seen, Slow.limit = [], 3
+            with self.assertRaisesRegex(RuntimeError, "preempted"):
+                self.quiet(wr.run_test, slow, Slow, [*sharded, "--shard", "0/2"])
+            Slow.limit = 1000
+            for shard in ("0/2", "1/2"):
+                self.quiet(wr.run_test, slow, Slow, [*sharded, "--shard", shard])
+            sharded_dir = self.quiet(wr.run_test, slow, Slow, [*sharded, "--merge", "2"])
+
+            # The other model's saved predictions, scored on the same windows, give the same scores
+            rescored = rescore(fine_dir, 1497, allow_test=split == "test")
+            again = rescore(sharded_dir, 1497, allow_test=split == "test")
+            for pair_id in pairs:
+                with self.subTest(split=split, pair=pair_id):
+                    expected = self.scores(whole, pair_id)
+                    self.assertNotEqual(expected, self.scores(fine_dir, pair_id))
+                    for metric, value in expected.items():
+                        self.assertAlmostEqual(rescored[pair_id][metric], value, places=10)
+                        self.assertAlmostEqual(self.scores(sharded_dir, pair_id)[metric], value, places=10)
+                        self.assertAlmostEqual(again[pair_id][metric], value, places=10)
+                    saved = fine_dir / f"pair{pair_id}"
+                    path = saved / "evaluation_results_stride1497.yaml"
+                    self.assertEqual(yaml.safe_load(path.read_text()), rescored[pair_id])
+                    self.assertEqual(
+                        (saved / "per_building_stride1497.csv").read_text(),
+                        (whole / f"pair{pair_id}" / "per_building.csv").read_text(),
+                    )
+
+        # Tuning and the dataset's own stride are not affected
+        with self.assertRaisesRegex(ValueError, "multiple of the dataset's stride 499"):
+            wr.run_test(self.config("bad", [1], test_stride=500), WeatherModel, ["--split", "validation"])
+        Slow.seen = []
+        self.quiet(wr.run_validation, self.config("slow", [1], test_stride=1497), Slow)
+        (Path(__file__).parent / "results_manual.yaml").unlink()
+        self.assertEqual(np.unique(np.diff(np.concatenate(Slow.seen[:2])))[0], 501)
+
+    def test_rescore_persistence(self):
+        """Persistence keeps a MASE of exactly 1 on every stride, in sharded runs and for copied scores."""
+
+        class Independent(Recorder):
+            setting_independent = True
+
+        config = self.config("rescore", [1, 3, 5, 7, 9, 11])
+        argv = ["--allow-test", "--run-id", "r"]
+        for i in range(2):
+            self.quiet(wr.run_test, config, Independent, [*argv, "--shard", f"{i}/2"])
+        run_dir = self.quiet(wr.run_test, config, Independent, [*argv, "--merge", "2"])
+        for stride in (499, 998, 499 * 40):  # 40 windows apart: more than one chunk of 20 windows
+            scores = rescore(run_dir, stride, allow_test=True)
+            self.assertEqual(list(scores), [1, 3, 5, 7, 9, 11])
+            self.assertEqual({s["mase"] for s in scores.values()}, {1.0})
+        self.assertEqual(rescore(run_dir, 499, allow_test=True)[9], self.scores(run_dir, 9))
+
+    def test_rescore_failures(self):
+        """Year 2 needs allow_test; wrong strides, unmerged runs and changed data are refused."""
+        config = self.config("refuse", [3])
+        run_dir = self.quiet(wr.run_test, config, Recorder, ["--allow-test"])
+        with patch("ctf4science.windowed_runner._load_test_series", side_effect=AssertionError("read year 2")):
+            with self.assertRaisesRegex(PermissionError, "allow-test"):
+                rescore(run_dir, 998)
+            with self.assertRaisesRegex(PermissionError, "allow-test"):
+                rescore_main([str(run_dir), "--stride", "998"])
+            validation_dir = self.quiet(wr.run_test, config, Recorder, ["--split", "validation"])
+            self.quiet(rescore_main, [str(validation_dir), "--stride", "998"])
+        for stride in (0, 500, -499):
+            with self.subTest(stride=stride), self.assertRaisesRegex(ValueError, "not a multiple"):
+                rescore(run_dir, stride, allow_test=True)
+        unmerged = self.quiet(wr.run_test, config, Recorder, ["--allow-test", "--run-id", "u", "--shard", "0/2"])
+        with self.assertRaises(FileNotFoundError):
+            rescore(unmerged, 998, allow_test=True)
+        path = run_dir / "zs_h96" / "fingerprint.json"
+        fingerprint = json.loads(path.read_text())
+        fingerprint["files"]["test/targets_PI_year2.npz"][1] += 1
+        path.write_text(json.dumps(fingerprint))
+        with self.assertRaisesRegex(ValueError, "data files have changed"):
+            rescore(run_dir, 998, allow_test=True)
 
     def test_bad_predictions(self):
         class WrongShape(Recorder):
