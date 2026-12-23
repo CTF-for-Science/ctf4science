@@ -12,14 +12,14 @@ def test(session):
 @nox.session(python=["3.13"])
 def lint(session):
     if not isinstance(session.virtualenv, nox.virtualenv.PassthroughEnv):
-        session.install("ruff")
+        session.install("ruff==0.17.6")  # newer releases add rules, which would break the CI
     session.run("ruff", "check")
 
 
 @nox.session(python=["3.13"])
 def format(session):
     if not isinstance(session.virtualenv, nox.virtualenv.PassthroughEnv):
-        session.install("ruff")
+        session.install("ruff==0.17.6")  # newer releases add rules, which would break the CI
     session.run("ruff", "format")
 
 

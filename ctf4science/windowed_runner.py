@@ -725,7 +725,7 @@ def _test_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_test(config_path: str | Path, ModelClass: type, argv: Sequence[str] | None = None) -> Path:  # noqa: N803
+def run_test(config_path: str | Path, ModelClass: type, argv: Sequence[str] | None = None) -> Path:
     r"""Train on the full training data and evaluate on the test year.
 
     Results go to ``results/{dataset}/{model}/{run_id}/``: per pair
@@ -824,7 +824,7 @@ def _save_pair(
     print(f"pair {pair_id}: " + ", ".join(f"{k}={v:.6g}" for k, v in scores.items()), flush=True)
 
 
-def run_validation(config_path: str | Path, ModelClass: type) -> dict[str, Any]:  # noqa: N803
+def run_validation(config_path: str | Path, ModelClass: type) -> dict[str, Any]:
     r"""Run one tuning trial: train and evaluate on the tuning split, never on the test year.
 
     Writes ``results_{batch_id}.yaml`` next to the script that calls this
@@ -919,7 +919,7 @@ def _profile_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_profile(config_path: str | Path, ModelClass: type, argv: Sequence[str] | None = None) -> list[dict[str, Any]]:  # noqa: N803
+def run_profile(config_path: str | Path, ModelClass: type, argv: Sequence[str] | None = None) -> list[dict[str, Any]]:
     r"""Time ``fit`` and ``predict`` on a small slice of the tuning split and write one JSON file per fit group.
 
     ``predict`` is timed on its second call, so one-off setup (compilation,
@@ -1034,7 +1034,7 @@ def _profile_group(task: _Task, name: str, pair_ids: list[int], n_sources: int, 
         "test_stride": test_stride,
         "estimated_test_predict_seconds": estimates,
         "peak_memory_gb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6,
-        "cpus": int(os.environ.get("SLURM_CPUS_PER_TASK", 1)),
+        "cpus": int(os.environ.get("SLURM_CPUS_PER_TASK", "1")),
         "node": os.environ.get("SLURMD_NODENAME"),
     }
     torch = sys.modules.get("torch")

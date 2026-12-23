@@ -84,7 +84,7 @@ def seed_everything(seed: int) -> None:
     import torch
 
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # needed by deterministic cuDNN LSTMs
-    np.random.seed(seed)
+    np.random.seed(seed)  # noqa: NPY002 -- seeds the global generator on purpose
     torch.manual_seed(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
@@ -251,9 +251,7 @@ class Scaler:
         scaled = (lookback - self.mean) / self.std
         temperature = lookback[..., TARGET_CHANNEL]
         change = (temperature - temperature[..., -1:]) / self.delta
-        past = torch.cat(
-            [scaled[..., COVARIATE_CHANNELS], scaled[..., [TARGET_CHANNEL]], change.unsqueeze(-1)], dim=-1
-        )
+        past = torch.cat([scaled[..., COVARIATE_CHANNELS], scaled[..., [TARGET_CHANNEL]], change.unsqueeze(-1)], dim=-1)
         if covariates is None:
             return past, None
         future = (covariates - self.mean[COVARIATE_CHANNELS]) / self.std[COVARIATE_CHANNELS]
@@ -375,8 +373,8 @@ class WindowedNeuralModel:
     def _hyperparameters(self, defaults: dict[str, Any]) -> dict[str, Any]:
         """Return the settings that determine the fit: the defaults, overridden by the config."""
         hp = {**TRAINING_DEFAULTS, **defaults}
-        for key in hp:
-            hp[key] = self.settings.get(key, hp[key])
+        for key, default in hp.items():
+            hp[key] = self.settings.get(key, default)
         for key in ("learning_rate", "batch_size"):
             hp[key] = self.settings[key]
         # These two do not affect the fit, so they are not part of a checkpoint's signature.

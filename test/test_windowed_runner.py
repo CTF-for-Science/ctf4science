@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import patch
 
 import numpy as np
@@ -45,8 +46,8 @@ def _pairs():
 class Recorder:
     """Base of the test models: persistence that records how it was called."""
 
-    calls: list = []
-    fits: list = []
+    calls: ClassVar[list] = []
+    fits: ClassVar[list] = []
 
     def __init__(self, config, group):
         self.config, self.group = config, group
@@ -446,7 +447,7 @@ class WindowedRunnerTest(unittest.TestCase):
         class Shares(WeatherModel):
             shares_context = True
             needs_starts = True
-            counts: list = []
+            counts: ClassVar[list] = []
             limit = 1000
 
             def predict(self, lookback, covariates, buildings, starts):
@@ -519,7 +520,7 @@ class WindowedRunnerTest(unittest.TestCase):
         class Slow(WeatherModel):
             shares_context = True
             needs_starts = True
-            seen: list = []
+            seen: ClassVar[list] = []
             limit = 1000
 
             def predict(self, lookback, covariates, buildings, starts):

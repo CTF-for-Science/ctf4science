@@ -13,11 +13,11 @@ MODELS = Path(__file__).resolve().parents[1] / "models"
 for name in ("generalized_lstm", "generalized_transformer", "tide"):
     sys.path.insert(0, str(MODELS / name))
 
-from generalized_lstm import GeneralizedLSTM  # noqa: E402
-from generalized_transformer import GeneralizedTransformer  # noqa: E402
-from tide import TiDE  # noqa: E402
+from generalized_lstm import GeneralizedLSTM
+from generalized_transformer import GeneralizedTransformer
+from tide import TiDE
 
-from ctf4science import windowed_training as wt  # noqa: E402
+from ctf4science import windowed_training as wt
 
 # On a CPU, vmap has no fast rule for attention and warns about it.
 pytestmark = pytest.mark.filterwarnings("ignore:There is a performance drop")
