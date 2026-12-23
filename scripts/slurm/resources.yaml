@@ -102,4 +102,4 @@ models:
     mem: 40G
     max_parallel: 4
     tune: {cpus_per_trial: 4}
-    full: {time: "8:00:00", shards: 36}  # guess, to be set after profiling
+    full: {time: "4:00:00", shards: 16}  # stride 35: 19 GPU-hours for each fs_*_h96, 10 for zs_h96
