@@ -54,7 +54,7 @@ models:
     cpus: 4
     mem: 40G
     max_parallel: 4
-    tune: {cpus_per_trial: 4}
+    tune: {gpus: 2, cpus: 8, mem: 80G, cpus_per_trial: 4}  # two trials at once, one GPU each
     full: {time: "8:00:00", shards: 4}
   transformer:
     folder: models/generalized_transformer
@@ -74,7 +74,7 @@ models:
     cpus: 4
     mem: 40G
     max_parallel: 4
-    tune: {cpus_per_trial: 4}
+    tune: {gpus: 2, cpus: 8, mem: 80G, cpus_per_trial: 4}  # two trials at once, one GPU each
     full: {time: "8:00:00", shards: 4}
   chronos2:
     folder: models/chronos-forecasting/ctf_buildings
