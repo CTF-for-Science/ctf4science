@@ -27,25 +27,25 @@ defaults:
 models:
   arx:
     folder: models/ar_model
-    partition: ckpt-all
+    partition: cpu-g2
     cpus: 4
-    mem: 32G
+    mem: 12G  # at most 6.4 GB used
     tune: {time: "1:00:00", cpus_per_trial: 1}  # 1 to 2 minutes per trial, mostly compilation
-    full: {time: "2:00:00", shards: 4}
+    full: {time: "1:00:00", shards: 4}  # minutes, measured
   sindyc:
     folder: models/sindy
-    partition: ckpt-all
+    partition: cpu-g2
     cpus: 4
-    mem: 32G
-    tune: {time: "2:00:00", cpus_per_trial: 1}  # 40 trials
-    full: {time: "2:00:00", shards: 4}
+    mem: 12G  # at most 6.4 GB used
+    tune: {time: "2:00:00", cpus_per_trial: 1}  # 100 trials
+    full: {time: "1:00:00", shards: 4}  # minutes, measured
   rc_3r2c:
     folder: models/rc_3r2c
-    partition: ckpt-all
+    partition: cpu-g2
     cpus: 4
-    mem: 32G
+    mem: 12G  # at most 6.4 GB used
     tune: {time: "1:00:00", cpus_per_trial: 4}
-    full: {time: "2:00:00", shards: 4}
+    full: {time: "1:00:00", shards: 4}  # minutes, measured
   lstm:
     folder: models/generalized_lstm
     needs_zero_shot: true  # few-shot groups fine-tune the zero-shot model of the same horizon
@@ -55,7 +55,7 @@ models:
     mem: 40G
     max_parallel: 4
     tune: {gpus: 2, cpus: 8, mem: 80G, cpus_per_trial: 4}  # two trials at once, one GPU each
-    full: {time: "8:00:00", shards: 4}
+    full: {time: "8:00:00", shards: 1}  # splitting the fine-tuning would change the scores slightly
   transformer:
     folder: models/generalized_transformer
     needs_zero_shot: true
@@ -65,7 +65,7 @@ models:
     mem: 40G
     max_parallel: 4
     tune: {gpus: 2, cpus: 8, mem: 80G, cpus_per_trial: 4}  # two trials at once, one GPU each
-    full: {time: "8:00:00", shards: 4}
+    full: {time: "8:00:00", shards: 1}  # splitting the fine-tuning would change the scores slightly
   tide:
     folder: models/tide
     needs_zero_shot: true
@@ -75,7 +75,7 @@ models:
     mem: 40G
     max_parallel: 4
     tune: {gpus: 2, cpus: 8, mem: 80G, cpus_per_trial: 4}  # two trials at once, one GPU each
-    full: {time: "8:00:00", shards: 4}
+    full: {time: "8:00:00", shards: 1}  # splitting the fine-tuning would change the scores slightly
   chronos2:
     folder: models/chronos-forecasting/ctf_buildings
     partition: gpu-rtx6k
@@ -84,7 +84,7 @@ models:
     mem: 40G
     max_parallel: 4
     tune: {time: "1:00:00", cpus_per_trial: 4}
-    full: {time: "3:00:00", shards: 4}
+    full: {time: "2:00:00", shards: 4}  # 3.1 GPU-hours for zs_h96 at stride 1
   timesfm:
     folder: models/timesfm
     partition: gpu-rtx6k
@@ -93,7 +93,7 @@ models:
     mem: 40G
     max_parallel: 4
     tune: {time: "1:00:00", cpus_per_trial: 4}
-    full: {time: "3:00:00", shards: 4}
+    full: {time: "2:00:00", shards: 2}  # 0.9 GPU-hours for zs_h96 at stride 1
   tabpfn:
     folder: models/ctftabpfn
     partition: gpu-rtx6k
