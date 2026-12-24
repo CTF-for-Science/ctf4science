@@ -737,10 +737,7 @@ class ModelTuner:
         batch_id = self._batch_id(str(tune.get_context().get_trial_id()))
         if not self.drain:
             return self._run_trial(config, batch_id)
-        result = self._run_trial_in_time(config, batch_id)
-        if self.keep_best_weights_only and self._outcome(result) is not None:
-            self._prune_weights(batch_id, result)
-        return result
+        return self._run_trial_in_time(config, batch_id)
 
     def _run_trial_in_time(self, config: dict[str, Any], batch_id: str) -> dict[str, Any]:
         r"""Run one trial for `_objective`, unless the time left is too short for another one (see ``drain``).
@@ -751,7 +748,10 @@ class ModelTuner:
         records = {record["batch_id"]: record for record in load_records(self.output_dir)}
         if batch_id in records:
             # It ended just before the search was interrupted, too late for Ray to notice
-            return records[batch_id]["result"]
+            result = records[batch_id]["result"]
+            if self.keep_best_weights_only:
+                self._prune_weights(batch_id, result)
+            return result
         start = time.time()
         running_dir = self.output_dir / "running"
         if not self._may_start(start, list(records.values())):
@@ -773,6 +773,9 @@ class ModelTuner:
                 "result": result,
             }
             save_record(self.output_dir, batch_id, record)
+            # While the marker exists, no other trial ends the experiment
+            if self.keep_best_weights_only and record["outcome"] is not None:
+                self._prune_weights(batch_id, result)
         finally:
             marker.unlink(missing_ok=True)
         return result
@@ -830,6 +833,29 @@ class ModelTuner:
                     obsolete = []
             for name in obsolete:
                 delete_trial_weights(dataset_name, model_name, name)
+
+    def _ended_trials(self, results: Any) -> list[dict[str, Any]]:
+        r"""Return the batch ID, outcome, settings and result of every trial that ran to an end.
+
+        With ``drain`` they come from the records, not from Ray: another trial
+        may end the experiment before Ray has received the result of the last
+        one. The weights are kept by the records, too (see `_prune_weights`).
+        """
+        if self.drain:
+            return load_records(self.output_dir)
+        trials = []
+        for ray_result in results:
+            result = ray_result.metrics or {}
+            batch_id = self._batch_id(str(result.get("trial_id")))
+            trials.append(
+                {
+                    "batch_id": batch_id,
+                    "outcome": self._outcome(result),
+                    "settings": ray_result.config,
+                    "result": result,
+                }
+            )
+        return trials
 
     def _prune_unfinished_trials(self) -> None:
         r"""Delete the training states of trials that were interrupted and did not run again before the search ended."""
@@ -1377,23 +1403,16 @@ class ModelTuner:
             raise RuntimeError("No trials completed successfully. Check the logs for more details.")
 
         try:
-            counts = collections.Counter(self._outcome(r.metrics or {}) for r in results)  # pyrefly: ignore
+            trials = self._ended_trials(results)
+            counts = collections.Counter(trial["outcome"] for trial in trials)
             print("Trials: " + ", ".join(f"{counts[name]} {name.replace('_', ' ')}" for name in OUTCOMES))
-            if not counts[COMPLETED]:
+            completed = [trial for trial in trials if trial["outcome"] == COMPLETED]
+            if not completed:
                 raise RuntimeError("No trial completed.")
-
-            # Try to get the best result
-            result = results.get_best_result(metric=self.metric, mode=self.mode)
-
-            if result is None:
-                raise RuntimeError("No best result found. Check the logs for more details.")
-            if result.config is None:
-                raise RuntimeError("No best config found. Check the logs for more details.")
-            if result.metrics is None:
-                raise RuntimeError("No best metrics found. Check the logs for more details.")
-
-            best_config = result.config
-            best_value = result.metrics[self.metric]
+            select = min if self.mode == "min" else max
+            best = select(completed, key=lambda trial: trial["result"][self.metric])
+            best_config = best["settings"]
+            best_value = best["result"][self.metric]
             print(f"Best {self.metric}: {best_value} (params: {best_config})")
 
             # Save results
@@ -1410,7 +1429,7 @@ class ModelTuner:
                 )
                 print("Optimal parameters saved to:", config_path)
                 if self.best_config_path is not None:
-                    self._save_best_config(result.metrics, counts, clock.seconds())
+                    self._save_best_config(best["batch_id"], best_value, counts, clock.seconds())
 
                 # Save tuning history
                 history_path = self.output_dir / f"tuning_history_{self.model_name}.yaml"
@@ -1478,7 +1497,7 @@ class ModelTuner:
             return time_budget_s
         return max(1, int(self.deadline - now))
 
-    def _save_best_config(self, metrics: dict[str, Any], counts: dict[str | None, int], seconds: float) -> None:
+    def _save_best_config(self, batch_id: str, score: float, counts: dict[str | None, int], seconds: float) -> None:
         r"""Write the best config, the trial it comes from, its score and the cost of the search to `best_config_path`."""
         assert self.best_config_path is not None
         path = Path(self.best_config_path)
@@ -1487,8 +1506,8 @@ class ModelTuner:
         content = {
             **self.blank_config,
             "tuning": {
-                "batch_id": self._batch_id(str(metrics["trial_id"])),
-                self.metric: float(metrics[self.metric]),
+                "batch_id": batch_id,
+                self.metric: float(score),
                 "trials_succeeded": counts[COMPLETED],
                 "trials_stopped_early": counts[STOPPED_EARLY],
                 "trials_out_of_time": counts[OUT_OF_TIME],

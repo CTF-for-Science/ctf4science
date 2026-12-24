@@ -331,6 +331,33 @@ class TestTuneModule(unittest.TestCase):
         self.assertTrue(paths[6].exists() and other_search.exists())
         self.assertTrue(all(path.with_name("fit_log.json").exists() for path in paths))
 
+    def test_last_trial_counts_even_if_ray_misses_it(self):
+        """A trial is marked as running until its weights are sorted out, and the best one comes from the records."""
+        tuner = self._drain_tuner("last", keep_best_weights_only=True)
+        running = []
+        prune = tuner._prune_weights
+
+        def check_marker(batch_id, result):
+            running.append([path.name for path in (tuner.output_dir / "running").iterdir()])
+            prune(batch_id, result)
+
+        tuner._prune_weights = check_marker
+        with patch.object(wr, "top_dir", self.top_dir):
+            paths = [self._make_weights(tuner._batch_id(f"t{i}")) for i in range(2)]
+            self._run(tuner, "t0", {"score": 2.0})
+            self._run(tuner, "t1", {"score": 1.0})
+        self.assertEqual(running, [[tuner._batch_id("t0")], [tuner._batch_id("t1")]])
+        self.assertEqual([path.exists() for path in paths], [False, True])
+        # Ray ended the experiment before it received the second result
+        ray_results = [MagicMock(metrics={"score": 2.0, "trial_id": "t0"}, config={"score": 2.0})]
+        trials = tuner._ended_trials(ray_results)
+        self.assertEqual(
+            {t["batch_id"]: t["result"]["score"] for t in trials},
+            {tuner._batch_id("t0"): 2.0, tuner._batch_id("t1"): 1.0},
+        )
+        tuner.drain = False  # then there are no records
+        self.assertEqual([t["settings"] for t in tuner._ended_trials(ray_results)], [{"score": 2.0}])
+
     def test_unfinished_trials_lose_their_weights(self):
         tuner = self._drain_tuner("unfinished", keep_best_weights_only=True)
         interrupted, best, other_search = tuner._batch_id("t0"), tuner._batch_id("t1"), "t0_pair1_2_abcdef"
