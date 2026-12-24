@@ -52,9 +52,9 @@ models:
     partition: gpu-rtx6k
     gpus: 1
     cpus: 4
-    mem: 40G
+    mem: 20G  # at most 7 GB used
     max_parallel: 4
-    tune: {gpus: 2, cpus: 8, mem: 80G, cpus_per_trial: 4}  # two trials at once, one GPU each
+    tune: {gpus: 2, cpus: 8, mem: 40G, cpus_per_trial: 4}  # two trials at once, one GPU each
     full: {time: "8:00:00", shards: 1}  # splitting the fine-tuning would change the scores slightly
   transformer:
     folder: models/generalized_transformer
@@ -62,9 +62,9 @@ models:
     partition: gpu-rtx6k
     gpus: 1
     cpus: 4
-    mem: 40G
+    mem: 20G  # at most 7 GB used
     max_parallel: 4
-    tune: {gpus: 2, cpus: 8, mem: 80G, cpus_per_trial: 4}  # two trials at once, one GPU each
+    tune: {gpus: 2, cpus: 8, mem: 40G, cpus_per_trial: 4}  # two trials at once, one GPU each
     full: {time: "8:00:00", shards: 1}  # splitting the fine-tuning would change the scores slightly
   tide:
     folder: models/tide
@@ -72,16 +72,16 @@ models:
     partition: gpu-rtx6k
     gpus: 1
     cpus: 4
-    mem: 40G
+    mem: 20G  # at most 7 GB used
     max_parallel: 4
-    tune: {gpus: 2, cpus: 8, mem: 80G, cpus_per_trial: 4}  # two trials at once, one GPU each
+    tune: {gpus: 2, cpus: 8, mem: 40G, cpus_per_trial: 4}  # two trials at once, one GPU each
     full: {time: "8:00:00", shards: 1}  # splitting the fine-tuning would change the scores slightly
   chronos2:
     folder: models/chronos-forecasting/ctf_buildings
     partition: gpu-rtx6k
     gpus: 1
     cpus: 4
-    mem: 40G
+    mem: 20G  # at most 7 GB used
     max_parallel: 4
     tune: {time: "1:00:00", cpus_per_trial: 4}
     full: {time: "2:00:00", shards: 4}  # 3.1 GPU-hours for zs_h96 at stride 1
@@ -90,7 +90,7 @@ models:
     partition: gpu-rtx6k
     gpus: 1
     cpus: 4
-    mem: 40G
+    mem: 20G  # at most 7 GB used
     max_parallel: 4
     tune: {time: "1:00:00", cpus_per_trial: 4}
     full: {time: "2:00:00", shards: 2}  # 0.9 GPU-hours for zs_h96 at stride 1
@@ -99,7 +99,7 @@ models:
     partition: gpu-rtx6k
     gpus: 1
     cpus: 4
-    mem: 40G
+    mem: 20G  # at most 7 GB used
     max_parallel: 4
     tune: {cpus_per_trial: 4}
     full: {time: "4:00:00", shards: 16}  # stride 35: 19 GPU-hours for each fs_*_h96, 10 for zs_h96

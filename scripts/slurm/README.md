@@ -24,7 +24,7 @@ $S/submit.py tune lstm:zs_h1 --test-run --time 0:15:00 --budget-minutes 4 --set 
 
 - The walltime is at most 4 h. The tuner's time budget is 15 minutes less, and it starts no trial that would not fit.
   `n_trials` in a tuning config also limits the number of trials.
-- The LSTM, Transformer and TiDE run two trials at once, on 2 GPUs. `--gpus 1 --cpus 4 --mem 40G` runs one at a time.
+- The LSTM, Transformer and TiDE run two trials at once, on 2 GPUs. `--gpus 1 --cpus 4 --mem 20G` runs one at a time.
 - The best config goes to `results/buildings/<model>/tuned/<group>.yaml` once the job has succeeded. To replace an
   existing one, give `--retune`. `--test-run` keeps it in the log folder.
 - Few-shot groups of the LSTM, Transformer and TiDE start from the tuned zero-shot model with the same horizon. Submit
