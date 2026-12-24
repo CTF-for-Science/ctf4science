@@ -6,7 +6,11 @@ file or automatic discovery of configs in a model's
 """
 
 import argparse
+import collections
 import datetime
+import fcntl
+import hashlib
+import json
 import math
 import os
 import shutil
@@ -26,6 +30,22 @@ from ray.tune.schedulers import ASHAScheduler
 from ctf4science.data_module import get_config, is_lower_is_better
 from ctf4science.eval_module import SCORE_MIN
 from ctf4science.performance_module import PerformanceMonitor
+from ctf4science.trial_control import (
+    COMPLETED,
+    FAILED,
+    OUT_OF_TIME,
+    OUTCOMES,
+    STOPPED_EARLY,
+    SearchClock,
+    TrialControl,
+    TrialStopped,
+    activate,
+    load_records,
+    reports_progress_path,
+    save_record,
+    write_json,
+)
+from ctf4science.windowed_runner import delete_trial_weights
 
 top_dir = Path(__file__).parent.parent
 
@@ -33,6 +53,11 @@ top_dir = Path(__file__).parent.parent
 SAVE_RESERVE_S = 300
 # A new trial only starts if this many times the longest trial so far still fits in the budget (used with ``drain``)
 DRAIN_SAFETY = 1.2
+# Trials that report their progress stop themselves in time, so they start as long as this many seconds are left
+MIN_START_S = 120
+# Ray ends the experiment this long after the deadline, so that a trial that finishes slightly late still counts.
+# It is part of `SAVE_RESERVE_S`.
+DRAIN_GRACE_S = 120
 
 
 def _slurm_allocation() -> dict[str, int] | None:
@@ -133,9 +158,20 @@ def _build_parser(description: str) -> argparse.ArgumentParser:
         "--drain",
         action="store_true",
         help=(
-            "Start no trial that would not finish within the time budget (judged by the longest trial so far), and "
-            "keep the budget within the wall time of the Slurm job"
+            "Lose no trial at the end of the time budget: a trial whose model reports its progress stops itself if it "
+            "would not finish in time; other models start no trial that would not fit, judged by the longest one so "
+            "far. Also keeps the budget within the wall time of the Slurm job"
         ),
+    )
+    tuning_group.add_argument(
+        "--stop-weak-trials",
+        action="store_true",
+        help="Stop a trial early if its held-out error is not among the best third (successive halving); needs --drain",
+    )
+    tuning_group.add_argument(
+        "--keep-best-weights-only",
+        action="store_true",
+        help="Delete the model weights of this run's trials, except those of the best one so far; needs --drain",
     )
     tuning_group.add_argument(
         "--best-config-path", help="Also write the best config, with its score, to this YAML file"
@@ -277,7 +313,8 @@ class ModelTuner:
     **_objective(self, config):**
 
     - Objective function for Ray Tune: generate config, run model via ``run_opt_main``, sum results.
-      Returns ``failure_score`` if the run fails or its results miss a tuned pair.
+      Returns ``failure_score`` if the run fails or its results miss a tuned pair, and NaN if the trial was
+      stopped early or ran out of time.
     - Parameters:
         - config : dict. Trial hyperparameter configuration.
     - Returns:
@@ -366,8 +403,10 @@ class ModelTuner:
         run_opt_main: Callable[[str], None] | None = None,
         cpus_per_trial: int | None = None,  # CPUs (and threads) per trial (None: derived from the available CPUs)
         run_id: str | None = None,  # Output directory name; the same ID resumes an interrupted run
-        drain: bool = False,  # Start no trial that would not finish within the time budget
+        drain: bool = False,  # Lose no trial at the end of the time budget
         best_config_path: str | None = None,  # Extra copy of the best config, with its score
+        stop_weak_trials: bool = False,  # Stop trials early whose held-out error is not among the best third
+        keep_best_weights_only: bool = False,  # Delete the model weights of all other trials of this run
     ) -> None:
         r"""Initialize the ModelTuner; see class docstring for parameters."""
 
@@ -425,6 +464,10 @@ class ModelTuner:
         self.cpus_per_trial = cpus_per_trial
         self.run_id = run_id
         self.drain = drain
+        if (stop_weak_trials or keep_best_weights_only) and not drain:
+            raise ValueError("stop_weak_trials and keep_best_weights_only need drain")
+        self.stop_weak_trials = stop_weak_trials
+        self.keep_best_weights_only = keep_best_weights_only
         self.best_config_path = best_config_path
         self.deadline: float | None = None
 
@@ -669,7 +712,7 @@ class ModelTuner:
             if param_config["type"] == "grid_search" and "grid" not in param_config:
                 raise ValueError(f"Missing grid values for parameter {param_name}")
 
-    def _objective(self, config: dict[str, Any]) -> dict[str, float]:
+    def _objective(self, config: dict[str, Any]) -> dict[str, Any]:
         r"""Objective function for Ray Tune: run one trial and return the metric.
 
         Called by Ray Tune for each trial. Generates a config with the trial's
@@ -687,38 +730,121 @@ class ModelTuner:
         -------
         dict
             The metric name with the trial's score (float), and
-            ``trial_failed: True`` if the score is the failure score.
+            ``trial_failed: True`` if the score is the failure score. A trial
+            that was stopped has the score NaN and its outcome under
+            ``trial_stopped``.
         """
+        batch_id = self._batch_id(str(tune.get_context().get_trial_id()))
         if not self.drain:
-            return self._run_trial(config)
-        # Markers of running trials and the durations of finished ones are shared through files,
-        # because every trial runs in its own process
-        running_dir = self.output_dir / "running"
-        times_path = self.output_dir / "trial_seconds.txt"
-        durations = [float(line) for line in times_path.read_text().split()] if times_path.exists() else []
+            return self._run_trial(config, batch_id)
+        result = self._run_trial_in_time(config, batch_id)
+        if self.keep_best_weights_only and self._outcome(result) is not None:
+            self._prune_weights(batch_id, result)
+        return result
+
+    def _run_trial_in_time(self, config: dict[str, Any], batch_id: str) -> dict[str, Any]:
+        r"""Run one trial for `_objective`, unless the time left is too short for another one (see ``drain``).
+
+        Every trial runs in its own process. They share what the others need to
+        know through files: a marker while a trial runs, a record once it has ended.
+        """
+        records = {record["batch_id"]: record for record in load_records(self.output_dir)}
+        if batch_id in records:
+            # It ended just before the search was interrupted, too late for Ray to notice
+            return records[batch_id]["result"]
         start = time.time()
-        if durations and self.deadline is not None and start + DRAIN_SAFETY * max(durations) > self.deadline:
+        running_dir = self.output_dir / "running"
+        if not self._may_start(start, list(records.values())):
+            assert self.deadline is not None
             # Reporting this result ends the experiment, so first let the running trials finish
-            while any(running_dir.iterdir()) and time.time() < self.deadline:
+            while any(running_dir.iterdir()) and time.time() < self.deadline + DRAIN_GRACE_S:
                 time.sleep(1)
             return {self.metric: math.nan, "trial_skipped": True}
-        marker = running_dir / str(tune.get_context().get_trial_id())
+        marker = running_dir / batch_id
         marker.touch()
         try:
-            result = self._run_trial(config)
+            with activate(TrialControl(self.output_dir, batch_id, self.deadline, self.stop_weak_trials)):
+                result = self._run_trial(config, batch_id)
+            record = {
+                "batch_id": batch_id,
+                "outcome": self._outcome(result),
+                "seconds": round(time.time() - start, 1),
+                "settings": config,
+                "result": result,
+            }
+            save_record(self.output_dir, batch_id, record)
         finally:
-            with open(times_path, "a") as f:
-                f.write(f"{time.time() - start:.1f}\n")
             marker.unlink(missing_ok=True)
         return result
 
-    def _run_trial(self, config: dict[str, Any]) -> dict[str, float]:
+    def _batch_id(self, trial_id: str) -> str:
+        r"""Return the name of a trial's files, which no other search uses.
+
+        Ray derives trial IDs from the clock, so searches that start together
+        can get the same ones. The tuned pairs and a hash of the output
+        directory make them unique. Both stay the same when a search resumes.
+        """
+        pairs = "_".join(map(str, self.pair_ids)) if self.pair_ids else "all"
+        search = hashlib.sha1(str(self.output_dir).encode()).hexdigest()[:6]
+        return f"{trial_id}_pair{pairs}_{search}"
+
+    def _may_start(self, now: float, records: list[dict[str, Any]]) -> bool:
+        r"""Return whether a new trial may start at time `now`, given the records of the trials that have ended."""
+        if self.deadline is None or not records:
+            return True
+        time_left = self.deadline - now
+        if reports_progress_path(self.output_dir).exists():
+            # Such a trial stops itself if it is too slow. Without time for the fastest one so far, none would finish.
+            fastest = min((r["seconds"] for r in records if r["outcome"] == COMPLETED), default=0)
+            return time_left >= max(MIN_START_S, fastest)
+        return time_left >= DRAIN_SAFETY * max(r["seconds"] for r in records)
+
+    def _outcome(self, result: dict[str, Any]) -> str | None:
+        r"""Return one of `OUTCOMES` for the result that a trial reported, or None if it did not run to an end."""
+        if result.get("trial_failed"):
+            return FAILED
+        if "trial_stopped" in result:
+            return result["trial_stopped"]
+        return COMPLETED if math.isfinite(result.get(self.metric, math.nan)) else None
+
+    def _prune_weights(self, batch_id: str, result: dict[str, Any]) -> None:
+        r"""Delete the model weights of an ended trial, or those of the best trial before it if this one is better.
+
+        Scores, settings and logs stay. Trials with exactly the best score all
+        keep their weights, because any of them may be selected in the end.
+        """
+        dataset_name, model_name = self.hp_config["dataset"]["name"], self.hp_config["model"].get("name")
+        best_path = self.output_dir / "best_trials.json"
+        with open(self.output_dir / "best_trials.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # another trial may end at the same time; released when the file closes
+            best = json.loads(best_path.read_text()) if best_path.exists() else None
+            kept = best["batch_ids"] if best else []
+            obsolete = [] if batch_id in kept else [batch_id]
+            if batch_id not in kept and self._outcome(result) == COMPLETED:
+                score = result[self.metric]
+                if best is None or (score < best["score"] if self.mode == "min" else score > best["score"]):
+                    write_json(best_path, {"score": score, "batch_ids": [batch_id]})
+                    obsolete = kept
+                elif score == best["score"]:
+                    write_json(best_path, {"score": score, "batch_ids": [*kept, batch_id]})
+                    obsolete = []
+            for name in obsolete:
+                delete_trial_weights(dataset_name, model_name, name)
+
+    def _prune_unfinished_trials(self) -> None:
+        r"""Delete the training states of trials that were interrupted and did not run again before the search ended."""
+        best_path = self.output_dir / "best_trials.json"
+        kept = json.loads(best_path.read_text())["batch_ids"] if best_path.exists() else []
+        # A trial deletes its config file when it ends, unless it failed
+        for path in self.output_dir.glob(f"hp_config_*{self._batch_id('')}.yaml"):
+            batch_id = path.stem.removeprefix("hp_config_")
+            if batch_id not in kept:
+                delete_trial_weights(self.hp_config["dataset"]["name"], self.hp_config["model"].get("name"), batch_id)
+
+    def _run_trial(self, config: dict[str, Any], batch_id: str) -> dict[str, Any]:
         r"""Run one trial for `_objective`."""
         failure = {self.metric: self.failure_score, "trial_failed": True}
         try:
-            # Get batch_id
-            batch_id = str(tune.get_context().get_trial_id())
-
             # Create a copy of the blank config to avoid modifying the original
             trial_config = self.blank_config.copy()
 
@@ -731,6 +857,11 @@ class ModelTuner:
             # Run model via injected callable
             try:
                 self._run_opt_main(config_path)
+            except TrialStopped as stopped:
+                print(f"Trial {batch_id} {stopped.outcome.replace('_', ' ')}: {stopped}", flush=True)
+                Path(config_path).unlink(missing_ok=True)
+                # NaN is never selected as the best score
+                return {self.metric: math.nan, "trial_stopped": stopped.outcome}
             except Exception as e:
                 print(f"Training failed: {e!s}")
                 traceback.print_exc()
@@ -1150,7 +1281,11 @@ class ModelTuner:
 
         # Convert time budget from hours to seconds
         time_budget_s = int(self.time_budget_hours * 3600)
+        clock = SearchClock(self.output_dir / "search_seconds.json")
         if self.drain:
+            if time_budget_s > 0:
+                # The jobs of an interrupted search share one time budget
+                time_budget_s = max(1, time_budget_s - int(clock.earlier))
             time_budget_s = self._start_drain(time_budget_s)
 
         # Configure scheduler if ASHA is enabled
@@ -1189,7 +1324,7 @@ class ModelTuner:
 
         # Always set time budget
         if time_budget_s > 0:
-            tune_config.time_budget_s = time_budget_s
+            tune_config.time_budget_s = time_budget_s + (DRAIN_GRACE_S if self.drain else 0)
             print(f"Using time budget: {time_budget_s / 3600:.4g} hours")
 
         # Create tuner with custom results directory
@@ -1216,7 +1351,10 @@ class ModelTuner:
             tuner = tune.Tuner(**tuner_kwargs)
 
         # Run optimization
-        results = tuner.fit()
+        with clock:
+            results = tuner.fit()
+        if self.keep_best_weights_only:
+            self._prune_unfinished_trials()
 
         # Stop performance monitoring if enabled
         if self.enable_performance_monitoring and self.performance_monitor:
@@ -1239,12 +1377,10 @@ class ModelTuner:
             raise RuntimeError("No trials completed successfully. Check the logs for more details.")
 
         try:
-            outcomes = [r.metrics or {} for r in results]  # pyrefly: ignore
-            scored = [m for m in outcomes if math.isfinite(m.get(self.metric, math.nan))]
-            n_failed = sum(bool(m.get("trial_failed")) for m in scored)
-            print(f"Trials: {len(scored) - n_failed} succeeded, {n_failed} failed")
-            if n_failed == len(scored):
-                raise RuntimeError("Every trial failed.")
+            counts = collections.Counter(self._outcome(r.metrics or {}) for r in results)  # pyrefly: ignore
+            print("Trials: " + ", ".join(f"{counts[name]} {name.replace('_', ' ')}" for name in OUTCOMES))
+            if not counts[COMPLETED]:
+                raise RuntimeError("No trial completed.")
 
             # Try to get the best result
             result = results.get_best_result(metric=self.metric, mode=self.mode)
@@ -1274,7 +1410,7 @@ class ModelTuner:
                 )
                 print("Optimal parameters saved to:", config_path)
                 if self.best_config_path is not None:
-                    self._save_best_config(result.metrics, len(scored) - n_failed, n_failed)
+                    self._save_best_config(result.metrics, counts, clock.seconds())
 
                 # Save tuning history
                 history_path = self.output_dir / f"tuning_history_{self.model_name}.yaml"
@@ -1342,18 +1478,23 @@ class ModelTuner:
             return time_budget_s
         return max(1, int(self.deadline - now))
 
-    def _save_best_config(self, metrics: dict[str, Any], n_succeeded: int, n_failed: int) -> None:
-        r"""Write the best config, the trial it comes from and its score to `best_config_path`."""
+    def _save_best_config(self, metrics: dict[str, Any], counts: dict[str | None, int], seconds: float) -> None:
+        r"""Write the best config, the trial it comes from, its score and the cost of the search to `best_config_path`."""
         assert self.best_config_path is not None
         path = Path(self.best_config_path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        n_gpus = (_slurm_allocation() or {"gpus": 0})["gpus"]
         content = {
             **self.blank_config,
             "tuning": {
-                "batch_id": str(metrics["trial_id"]),
+                "batch_id": self._batch_id(str(metrics["trial_id"])),
                 self.metric: float(metrics[self.metric]),
-                "trials_succeeded": n_succeeded,
-                "trials_failed": n_failed,
+                "trials_succeeded": counts[COMPLETED],
+                "trials_stopped_early": counts[STOPPED_EARLY],
+                "trials_out_of_time": counts[OUT_OF_TIME],
+                "trials_failed": counts[FAILED],
+                "search_hours": round(seconds / 3600, 3),
+                "gpu_hours": round(n_gpus * seconds / 3600, 3),
                 "output_dir": str(self.output_dir),
             },
         }
@@ -1466,6 +1607,8 @@ class ModelTuner:
                     run_id=args.run_id,
                     drain=args.drain,
                     best_config_path=args.best_config_path,
+                    stop_weak_trials=args.stop_weak_trials,
+                    keep_best_weights_only=args.keep_best_weights_only,
                 )
                 tuner.run_optimization()
             except Exception as e:

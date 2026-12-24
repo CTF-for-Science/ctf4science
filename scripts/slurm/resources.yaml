@@ -11,7 +11,7 @@ defaults:
   max_parallel: 8  # array tasks running at once
   tune:
     time: "4:00:00"  # 4 h is the limit for tuning
-    reserve_minutes: 15  # the tuner's time budget is the walltime minus this
+    reserve_minutes: 10  # the tuner's time budget is the walltime minus this
     data_cache: false  # true: trials share a copy of the 950 MB source file in $TMPDIR
     gpus_per_trial: 1  # ignored without GPUs; 0.5 runs two trials on one GPU
   profile:
@@ -30,14 +30,14 @@ models:
     partition: cpu-g2
     cpus: 4
     mem: 12G  # at most 6.4 GB used
-    tune: {time: "1:00:00", cpus_per_trial: 1}  # 1 to 2 minutes per trial, mostly compilation
+    tune: {cpus_per_trial: 1}  # 1 to 2 minutes per trial, mostly compilation
     full: {time: "1:00:00", shards: 4}  # minutes, measured
   sindyc:
     folder: models/sindy
     partition: cpu-g2
     cpus: 4
     mem: 12G  # at most 6.4 GB used
-    tune: {time: "2:00:00", cpus_per_trial: 1}  # 100 trials
+    tune: {cpus_per_trial: 1}
     full: {time: "1:00:00", shards: 4}  # minutes, measured
   rc_3r2c:
     folder: models/rc_3r2c
@@ -55,7 +55,8 @@ models:
     mem: 20G  # at most 7 GB used
     max_parallel: 4
     tune: {gpus: 2, cpus: 8, mem: 40G, cpus_per_trial: 4}  # two trials at once, one GPU each
-    full: {time: "8:00:00", shards: 1}  # splitting the fine-tuning would change the scores slightly
+    # The largest network needs up to 6 h each for pretraining and for fine-tuning, before the prediction
+    full: {time: "12:00:00", shards: 1}  # splitting the fine-tuning would change the scores slightly
   transformer:
     folder: models/generalized_transformer
     needs_zero_shot: true
@@ -65,7 +66,8 @@ models:
     mem: 20G  # at most 7 GB used
     max_parallel: 4
     tune: {gpus: 2, cpus: 8, mem: 40G, cpus_per_trial: 4}  # two trials at once, one GPU each
-    full: {time: "8:00:00", shards: 1}  # splitting the fine-tuning would change the scores slightly
+    # The largest network needs 3.5 h for pretraining, 7 h for fine-tuning and 1 h or 2 h for the prediction
+    full: {time: "12:00:00", shards: 1}  # splitting the fine-tuning would change the scores slightly
   tide:
     folder: models/tide
     needs_zero_shot: true

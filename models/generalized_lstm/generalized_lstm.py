@@ -3,7 +3,7 @@
 import torch
 from torch import nn
 
-from ctf4science.windowed_training import LEVEL_FEATURE, N_PAST_FEATURES, WindowedNeuralModel
+from ctf4science.windowed_training import LEVEL_FEATURE, LOOKBACK, N_PAST_FEATURES, WindowedNeuralModel
 
 
 class LSTMNetwork(nn.Module):
@@ -50,3 +50,9 @@ class GeneralizedLSTM(WindowedNeuralModel):
 
     def build_network(self, architecture, horizon):
         return LSTMNetwork(int(architecture["hidden_size"]), int(architecture["num_layers"]))
+
+    @staticmethod
+    def bytes_per_window(architecture, horizon):
+        """Proportional to steps, layers and width; measured with 1 to 4 layers of 64 to 512 units."""
+        steps = LOOKBACK + (horizon if horizon > 1 else 0)
+        return 27 * steps * int(architecture["num_layers"]) * int(architecture["hidden_size"])

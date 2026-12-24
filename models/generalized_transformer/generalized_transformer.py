@@ -91,3 +91,9 @@ class GeneralizedTransformer(WindowedNeuralModel):
     def build_network(self, architecture, horizon):
         a = {k: int(v) for k, v in architecture.items()}
         return TransformerNetwork(a["d_model"], a["num_layers"], a["n_heads"], horizon)
+
+    @staticmethod
+    def bytes_per_window(architecture, horizon):
+        """Proportional to steps and width; measured with 1 to 4 layers of width 64 to 384."""
+        steps = LOOKBACK + (horizon if horizon > 1 else 0)
+        return steps * int(architecture["d_model"]) * (72 * int(architecture["num_layers"]) + 21)

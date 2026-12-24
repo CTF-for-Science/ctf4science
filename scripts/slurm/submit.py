@@ -236,6 +236,7 @@ class Submission:
             command += ["--publish", str(best), str(target)]
         command += [str(folder), "optimize_parameters.py", "--config-path", str(config_path)]
         command += ["--run-id", self.run_id, "--time-budget-hours", f"{budget / 60:.4f}", "--drain"]
+        command += ["--stop-weak-trials", "--keep-best-weights-only"]
         command += ["--best-config-path", str(best), "--cpus-per-trial", str(cpus_per_trial)]
         if str(resources["gpus"]) != "0":
             command += ["--gpus-per-trial", str(resources["gpus_per_trial"])]
@@ -390,7 +391,7 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--max-parallel", type=int, help="full: shards running at once")
 
     group = parser.add_argument_group("tune")
-    group.add_argument("--budget-minutes", type=float, help="time budget of the tuner (default: walltime - 15)")
+    group.add_argument("--budget-minutes", type=float, help="time budget of the tuner (default: walltime - 10)")
     group.add_argument("--cpus-per-trial", type=int)
     group.add_argument("--gpus-per-trial", type=float)
     group.add_argument(

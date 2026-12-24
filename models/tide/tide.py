@@ -81,3 +81,9 @@ class TiDE(WindowedNeuralModel):
 
     def build_network(self, architecture, horizon):
         return TiDENetwork(**{k: int(v) for k, v in architecture.items()}, horizon=horizon)
+
+    @staticmethod
+    def bytes_per_window(architecture, horizon):
+        """Proportional to steps and width, because the projection of each step's covariates needs almost all of it."""
+        steps = LOOKBACK + (horizon if horizon > 1 else 0)
+        return 12 * steps * int(architecture["hidden_size"])

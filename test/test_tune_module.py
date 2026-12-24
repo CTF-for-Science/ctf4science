@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import math
 import tempfile
 import time
@@ -7,11 +8,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 import yaml
 
 from ctf4science import tune_module as tm
+from ctf4science import windowed_runner as wr
 from ctf4science.data_module import get_config
 from ctf4science.eval_module import SCORE_MIN
+from ctf4science.trial_control import TrialStopped, load_records, reports_progress_path, save_record
 from ctf4science.tune_module import ModelTuner, _build_parser
 
 
@@ -22,7 +26,8 @@ def _make_tuner(dataset_name, pair_ids, mode):
     tuner.pair_ids = pair_ids
     tuner.dataset_config = get_config(dataset_name)
     tuner.tuning_metric = tuner.dataset_config.get("tuning_metric")
-    tuner.drain = False
+    tuner.drain = tuner.stop_weak_trials = tuner.keep_best_weights_only = False
+    tuner.output_dir = Path("results")
     tuner.mode = ModelTuner._resolve_mode(mode, tuner.dataset_config)
     return tuner
 
@@ -86,7 +91,7 @@ class TestTuneModule(unittest.TestCase):
         self.assertIsNone(parser.parse_args([]).mode)
         self.assertEqual(parser.parse_args(["--mode", "max"]).mode, "max")
 
-    def _init_tuner(self, dataset_name, mode=None):
+    def _init_tuner(self, dataset_name, mode=None, **options):
         """Run the real ModelTuner.__init__ without starting Ray, writing its output directory to the temp dir."""
         config_path = self.top_dir / f"tune_{dataset_name}.yaml"
         hp_config = {
@@ -100,7 +105,7 @@ class TestTuneModule(unittest.TestCase):
             patch("ctf4science.tune_module.ray.is_initialized", return_value=True),
             patch("ctf4science.tune_module.top_dir", self.top_dir),
         ):
-            tuner = ModelTuner(config_path=str(config_path), mode=mode, run_opt_main=lambda path: None)
+            tuner = ModelTuner(config_path=str(config_path), mode=mode, run_opt_main=lambda path: None, **options)
         self.assertTrue(tuner.output_dir.is_relative_to(self.top_dir))
         return tuner
 
@@ -164,7 +169,7 @@ class TestTuneModule(unittest.TestCase):
 
         # _objective reads results_<trial>.yaml next to the file that defines run_opt_main
         run_opt_main.__code__ = run_opt_main.__code__.replace(co_filename=str(self.top_dir / "run_opt.py"))
-        results_path = self.top_dir / "results_trial0.yaml"
+        results_path = self.top_dir / f"results_{tuner._batch_id('trial0')}.yaml"
         tuner._run_opt_main = run_opt_main
         context = MagicMock()
         context.get_trial_id.return_value = "trial0"
@@ -186,32 +191,251 @@ class TestTuneModule(unittest.TestCase):
         with patch("ctf4science.tune_module.tune.get_context"), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(tuner._objective({}), {"score": 200.0, "trial_failed": True})
 
-    def test_drain(self):
-        """With drain, a trial that would not fit before the deadline is skipped; others record their duration."""
+    def _drain_tuner(self, name, budget_s=500, **options):
+        """Return a tuner with drain whose trials get the score of their setting `score`, without Ray or a model."""
         tuner = _make_tuner("errors", [1, 2], None)
-        tuner.metric, tuner.drain = "score", True
-        tuner.output_dir = self.top_dir / "drain"
+        tuner.metric, tuner.drain, tuner.output_dir = "score", True, self.top_dir / name
+        tuner.hp_config["model"] = {"name": "Net"}
+        for key, value in options.items():
+            setattr(tuner, key, value)
+        tuner._run_trial = lambda config, batch_id: dict(config)
+        tuner._start_drain(budget_s)
+        return tuner
+
+    @staticmethod
+    def _run(tuner, trial_id, result):
+        """Run the objective for one trial that ends with `result`."""
+        context = MagicMock()
+        context.get_trial_id.return_value = trial_id
+        with patch("ctf4science.tune_module.tune.get_context", return_value=context):
+            return tuner._objective(result)
+
+    def test_deadline(self):
+        """The deadline is the end of the time budget or shortly before the end of the job."""
+        tuner = self._drain_tuner("deadline")
         with patch.dict("os.environ", {"SLURM_JOB_END_TIME": str(time.time() + 1000 + tm.SAVE_RESERVE_S)}):
             self.assertAlmostEqual(tuner._start_drain(3600), 1000, delta=2)  # the job ends before the budget does
             self.assertAlmostEqual(tuner._start_drain(500), 500, delta=1)
-        calls = []
-        tuner._run_trial = lambda config: calls.append(config) or {"score": 1.0}
-        context = MagicMock()
-        context.get_trial_id.return_value = "t0"
-        with patch("ctf4science.tune_module.tune.get_context", return_value=context):
-            self.assertEqual(tuner._objective({}), {"score": 1.0})  # the first trial always starts
-            times = tuner.output_dir / "trial_seconds.txt"
-            self.assertEqual(len(times.read_text().split()), 1)
-            self.assertEqual(list((tuner.output_dir / "running").iterdir()), [])
-            times.write_text("100\n450\n")  # 1.2 x 450 s does not fit in 500 s
-            result = tuner._objective({})
+
+    def test_drain(self):
+        """Without progress reports, a trial that would not fit before the deadline is skipped."""
+        tuner = self._drain_tuner("drain")
+        self.assertEqual(self._run(tuner, "t0", {"score": 1.0}), {"score": 1.0})  # the first trial always starts
+        self.assertEqual(len(load_records(tuner.output_dir)), 1)
+        self.assertEqual(list((tuner.output_dir / "running").iterdir()), [])
+        save_record(tuner.output_dir, "long", {"batch_id": "long", "outcome": "completed", "seconds": 450})
+        result = self._run(tuner, "t1", {"score": 2.0})  # 1.2 x 450 s does not fit in 500 s
         self.assertTrue(math.isnan(result["score"]) and result["trial_skipped"])
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(load_records(tuner.output_dir)), 2)
         stopper = tm._DrainStopper()
         stopper("t0", {"score": 1.0})
         self.assertFalse(stopper.stop_all())
         stopper("t1", result)
         self.assertTrue(stopper.stop_all())
+
+    def test_drain_with_progress_reports(self):
+        """Trials that stop themselves in time start, unless even the fastest one would not fit."""
+        tuner = self._drain_tuner("progress")
+        reports_progress_path(tuner.output_dir).touch()
+        records = [
+            {"outcome": "completed", "seconds": 450},
+            {"outcome": "completed", "seconds": 300},
+            {"outcome": "stopped_early", "seconds": 60},
+        ]
+        for time_left, records_so_far, starts in (
+            (1, [], True),
+            (310, records, True),
+            (290, records, False),
+            (130, records[2:], True),
+            (tm.MIN_START_S - 1, records[2:], False),
+        ):
+            with self.subTest(time_left=time_left, n_records=len(records_so_far)):
+                self.assertEqual(tuner._may_start(tuner.deadline - time_left, records_so_far), starts)
+
+    def test_interrupted_trial_leaves_no_record(self):
+        """A trial that is killed runs again when the search resumes; one that had ended does not."""
+        tuner = self._drain_tuner("interrupted")
+        done = tuner._run_trial
+
+        def killed(config, batch_id):
+            raise KeyboardInterrupt
+
+        tuner._run_trial = killed
+        with self.assertRaises(KeyboardInterrupt):
+            self._run(tuner, "t0", {"score": 1.0})
+        self.assertEqual(load_records(tuner.output_dir), [])
+        self.assertEqual(list((tuner.output_dir / "running").iterdir()), [])
+        tuner._run_trial = done
+        self.assertEqual(self._run(tuner, "t0", {"score": 1.0}), {"score": 1.0})
+        tuner._run_trial = killed
+        self.assertEqual(self._run(tuner, "t0", {"score": 1.0}), {"score": 1.0})
+
+    def test_batch_id(self):
+        """Searches that get the same trial IDs from Ray use different files; a resumed search uses its old ones."""
+        ids = set()
+        for pair_ids, run in (([1], "a"), ([2], "a"), ([1], "b"), (None, "a")):
+            tuner = _make_tuner("errors", pair_ids, None)
+            tuner.output_dir = self.top_dir / "ids" / str(pair_ids) / run
+            ids.add(tuner._batch_id("abcde_00000"))
+            self.assertEqual(tuner._batch_id("abcde_00000"), tuner._batch_id("abcde_00000"))
+        self.assertEqual(len(ids), 4)
+        self.assertTrue(all(i.startswith("abcde_00000_pair") and wr._folder_name(i, "id") == i for i in ids))
+
+    def test_stopped_trial(self):
+        """A stopped trial gets the score NaN and its outcome, not the failure score."""
+        tuner = _make_tuner("errors", [1, 2], None)
+        tuner.metric, tuner.failure_score, tuner.blank_config = "score", 200.0, {"model": {}}
+        tuner._generate_config = lambda config, template, name: str(self.top_dir / "unused")
+
+        def stopped(config_path):
+            raise TrialStopped("out_of_time", "too slow")
+
+        tuner._run_opt_main = stopped
+        with patch("ctf4science.tune_module.tune.get_context"), patch("builtins.print"):
+            result = tuner._objective({})
+        self.assertTrue(math.isnan(result["score"]))
+        self.assertEqual(tuner._outcome(result), "out_of_time")
+        self.assertEqual(tuner._outcome({"score": 200.0, "trial_failed": True}), "failed")
+        self.assertEqual(tuner._outcome({"score": 1.0}), "completed")
+        self.assertIsNone(tuner._outcome({"score": math.nan, "trial_skipped": True}))
+
+    def _make_weights(self, batch_id):
+        path = self.top_dir / "results/errors/Net/validation" / batch_id / "zs_h1/checkpoint/pretrained.pt"
+        path.parent.mkdir(parents=True)
+        path.write_text("weights")
+        path.with_name("fit_log.json").write_text("log")
+        return path
+
+    def test_only_the_best_weights_stay(self):
+        """After every trial, only the best completed one so far has weights. Other searches are not touched."""
+        tuner = self._drain_tuner("prune", keep_best_weights_only=True)
+        other_search = self._make_weights("t0")
+        nan = math.nan
+        failed = {"score": 0.0, "trial_failed": True}  # even with a good score
+        results = [
+            ({"score": nan, "trial_stopped": "stopped_early"}, []),
+            ({"score": 3.0}, [1]),
+            ({"score": 4.0}, [1]),
+            (failed, [1]),
+            ({"score": 2.0}, [4]),
+            ({"score": 2.0}, [4, 5]),  # the tuner may select either
+            ({"score": 1.0}, [6]),
+        ]
+        paths = []
+        with patch.object(wr, "top_dir", self.top_dir):
+            for i, (result, expected) in enumerate(results):
+                paths.append(self._make_weights(tuner._batch_id(f"t{i}")))
+                self._run(tuner, f"t{i}", result)
+                self.assertEqual([j for j, path in enumerate(paths) if path.exists()], expected)
+            self._run(tuner, "t6", {"score": 1.0})  # a resumed search may report a trial again
+        self.assertTrue(paths[6].exists() and other_search.exists())
+        self.assertTrue(all(path.with_name("fit_log.json").exists() for path in paths))
+
+    def test_unfinished_trials_lose_their_weights(self):
+        tuner = self._drain_tuner("unfinished", keep_best_weights_only=True)
+        interrupted, best, other_search = tuner._batch_id("t0"), tuner._batch_id("t1"), "t0_pair1_2_abcdef"
+        paths = {name: self._make_weights(name) for name in (interrupted, best, other_search)}
+        for name in paths:
+            (tuner.output_dir / f"hp_config_{name}.yaml").touch()
+        (tuner.output_dir / "best_trials.json").write_text(json.dumps({"score": 1.0, "batch_ids": [best]}))
+        with patch.object(wr, "top_dir", self.top_dir):
+            tuner._prune_unfinished_trials()
+        self.assertEqual([name for name, path in paths.items() if path.exists()], [best, other_search])
+
+    def test_new_options_need_drain(self):
+        for option in ("stop_weak_trials", "keep_best_weights_only"):
+            with self.subTest(option=option), self.assertRaisesRegex(ValueError, "need drain"):
+                self._init_tuner("errors", **{option: True})
+
+    # Whole searches with Ray
+
+    def _search(self, run_id, trials, budget_s=600):
+        """Run a search with Ray, two trials at a time; `trials` holds (final error, seconds per step) of each."""
+        top_dir = str(self.top_dir)
+
+        def run_opt_main(config_path):
+            # Runs in a process of its own, so nothing that the test has patched applies here
+            import time
+            from pathlib import Path
+
+            import yaml
+
+            from ctf4science import trial_control, windowed_runner
+
+            windowed_runner.top_dir = Path(top_dir)
+            model = yaml.safe_load(Path(config_path).read_text())["model"]
+            error, seconds = model["trial"]
+            batch_id = model["batch_id"]
+            weights = Path(top_dir) / "results/errors/Net/validation" / batch_id / "zs_h1/checkpoint/pretrained.pt"
+            weights.parent.mkdir(parents=True)
+            weights.write_text("weights")
+            control = trial_control.current()
+            control.begin(10)
+            for step in range(1, 11):
+                control.check_time()
+                time.sleep(seconds)
+                if step < 10:
+                    control.report(step, error, 0.0)
+            control.finish(error)
+            if error < 0:
+                raise RuntimeError("broken")
+            content = {"pairs": [{"pair_id": 1, "metrics": {"mae": error}}]}
+            (Path(top_dir) / f"results_{batch_id}.yaml").write_text(yaml.safe_dump(content))
+
+        run_opt_main.__code__ = run_opt_main.__code__.replace(co_filename=str(self.top_dir / "run_opt.py"))
+        config_path, best_path = self.top_dir / f"{run_id}.yaml", self.top_dir / f"{run_id}.best.yaml"
+        space = {"trial": {"type": "choice", "choices": [list(trial) for trial in trials]}}
+        config = {
+            "dataset": {"name": "errors", "pair_id": [1]},
+            "model": {"name": "Net", "exhaustive_grid": True},
+            "hyperparameters": space,
+        }
+        config_path.write_text(yaml.safe_dump(config))
+        with patch("ctf4science.tune_module.top_dir", self.top_dir):
+            tuner = ModelTuner(
+                config_path=str(config_path),
+                run_opt_main=run_opt_main,
+                cpus_per_trial=1,
+                run_id=run_id,
+                time_budget_hours=budget_s / 3600,
+                drain=True,
+                stop_weak_trials=True,
+                keep_best_weights_only=True,
+                best_config_path=str(best_path),
+            )
+            tuner.run_optimization()
+        kept = (self.top_dir / "results/errors/Net/validation").glob(f"*{tuner._batch_id('')}/zs_h1/checkpoint/*.pt")
+        return tuner, yaml.safe_load(best_path.read_text()), [path.parts[-4] for path in kept]
+
+    # Ray leaves the log files of a trial open when a search ends before all trials
+    @pytest.mark.filterwarnings("ignore::ResourceWarning", "ignore::pytest.PytestUnraisableExceptionWarning")
+    def test_search(self):
+        """Early stopping, time limits and deletion of weights work with trials that run at the same time."""
+        tm.ray.init(num_cpus=2, include_dashboard=False)
+        self.addCleanup(tm.ray.shutdown)
+
+        errors = [0.5, 0.4, 0.3, 0.2, 0.9, 0.8, 0.1, 0.7, -1.0]
+        tuner, best, kept = self._search("weak", [(error, 0.1) for error in errors])
+        outcomes = {r["settings"]["trial"][0]: r["outcome"] for r in load_records(tuner.output_dir)}
+        self.assertEqual(set(outcomes), set(errors))
+        self.assertEqual((outcomes[0.1], outcomes[-1.0]), ("completed", "failed"))
+        self.assertEqual({outcomes[0.9], outcomes[0.8], outcomes[0.7]}, {"stopped_early"})
+        tuning = best["tuning"]
+        self.assertEqual((best["model"]["trial"][0], tuning["score"]), (0.1, 0.1))
+        self.assertEqual(kept, [tuning["batch_id"]])
+        self.assertEqual(tuning["trials_succeeded"], list(outcomes.values()).count("completed"))
+        self.assertEqual(tuning["trials_stopped_early"], list(outcomes.values()).count("stopped_early"))
+        self.assertEqual((tuning["trials_failed"], tuning["trials_out_of_time"]), (1, 0))
+        self.assertGreater(tuning["search_hours"], 0)
+        self.assertEqual(list(self.top_dir.glob("results_*.yaml")), [])
+
+        # The first trial would need 100 s and 60 s for its validation, so it stops itself. The third does not start,
+        # because less than 2 minutes are left.
+        tuner, best, kept = self._search("time", [(0.1, 10), (0.2, 0.1), (0.3, 0.1)], budget_s=110)
+        outcomes = {r["settings"]["trial"][0]: r["outcome"] for r in load_records(tuner.output_dir)}
+        self.assertEqual(outcomes, {0.1: "out_of_time", 0.2: "completed"})
+        self.assertEqual((best["tuning"]["score"], best["tuning"]["trials_out_of_time"]), (0.2, 1))
+        self.assertEqual(kept, [best["tuning"]["batch_id"]])
 
     # Slurm resources, grids, empty spaces
 

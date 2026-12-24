@@ -8,7 +8,6 @@ r"""List the jobs of submit.py with their state and best score.
 import argparse
 import collections
 import json
-import math
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -16,6 +15,8 @@ from typing import Any
 import yaml
 
 LOGS = Path(__file__).resolve().parent / "logs"
+# Outcomes of tuning trials that did not complete (see ctf4science.trial_control)
+OTHER_OUTCOMES = ("stopped_early", "out_of_time", "failed")
 
 
 def slurm_states(job_ids: list[str]) -> dict[str, list[tuple[str, str]]]:
@@ -30,24 +31,28 @@ def slurm_states(job_ids: list[str]) -> dict[str, list[tuple[str, str]]]:
     return states
 
 
+def describe_trials(counts: list[int]) -> str:
+    """Describe the numbers of completed trials and of those with one of OTHER_OUTCOMES."""
+    completed, *others = counts
+    return ", ".join([f"{completed} completed", *(f"{n} {o.replace('_', ' ')}" for n, o in zip(others, OTHER_OUTCOMES))])
+
+
 def tune_score(job: dict[str, Any], finished: bool) -> str:
     best = Path(job["best"])
     if best.exists():
         tuning = yaml.safe_load(best.read_text())["tuning"]
-        return f"best {tuning['score']:.4f} ({tuning['trials_succeeded']} trials, {tuning['trials_failed']} failed)"
-    # Ray writes one result file per trial while the run is going on
-    scores, failed = [], 0
-    for path in Path(job["tune_dir"]).glob("ray/*/result.json"):
-        for line in path.read_text().splitlines():
-            result = json.loads(line)
-            if result.get("trial_failed"):
-                failed += 1
-            elif math.isfinite(result.get("score", math.nan)):
-                scores.append(result["score"])
-    if not scores and not failed:
+        # Searches before the second round only counted succeeded and failed trials
+        counts = [tuning.get(f"trials_{outcome}", 0) for outcome in ("succeeded", *OTHER_OUTCOMES)]
+        gpu_hours = f", {tuning['gpu_hours']:.1f} GPU-hours" if tuning.get("gpu_hours") else ""
+        return f"best {tuning['score']:.4f} ({describe_trials(counts)}{gpu_hours})"
+    # The tuner writes one record per ended trial while the search is going on
+    records = [json.loads(path.read_text()) for path in Path(job["tune_dir"]).glob("trials/*.json")]
+    if not records:
         return "no result" if finished else ""
-    best_so_far = f"best so far {min(scores):.4f}" if scores else "no success yet"
-    return f"{best_so_far} ({len(scores)} trials, {failed} failed)"
+    outcomes = collections.Counter(record["outcome"] for record in records)
+    scores = [record["result"]["score"] for record in records if record["outcome"] == "completed"]
+    best_so_far = f"best so far {min(scores):.4f}" if scores else "none completed yet"
+    return f"{best_so_far} ({describe_trials([outcomes[name] for name in ('completed', *OTHER_OUTCOMES)])})"
 
 
 def score(job: dict[str, Any], finished: bool) -> str:

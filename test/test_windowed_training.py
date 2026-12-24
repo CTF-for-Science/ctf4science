@@ -1,5 +1,6 @@
 """Tests of the training procedure shared by the generalized LSTM, Transformer and TiDE, on synthetic buildings."""
 
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from generalized_lstm import GeneralizedLSTM
 from generalized_transformer import GeneralizedTransformer
 from tide import TiDE
 
+from ctf4science import trial_control
 from ctf4science import windowed_training as wt
 
 # On a CPU, vmap has no fast rule for attention and warns about it.
@@ -228,6 +230,197 @@ def test_windows_per_pass_changes_only_rounding(case, tmp_path):
     np.testing.assert_allclose(losses[32], losses[None], rtol=1e-4)
     for name, gradient in gradients[None].items():
         torch.testing.assert_close(gradients[32][name], gradient, atol=1e-6, rtol=1e-4)
+
+
+# Networks at the ends of the search spaces: settings, copies, and the plan that they need
+LARGE = {
+    "lstm": {"hidden_size": 512, "num_layers": 4},
+    "transformer": {"d_model": 384, "num_layers": 4, "n_heads": 4},
+    "tide": {
+        "hidden_size": 1024,
+        "num_layers": 4,
+        "temporal_width": 4,
+        "decoder_output_dim": 8,
+        "temporal_hidden": 128,
+    },
+}
+FIRST_ROUND = {
+    "lstm": {"hidden_size": 256, "num_layers": 3},
+    "transformer": {"d_model": 256, "num_layers": 3, "n_heads": 4},
+    "tide": {"hidden_size": 512, "num_layers": 2, "temporal_width": 4, "decoder_output_dim": 8, "temporal_hidden": 128},
+}
+
+
+def plan_of(case, architecture, horizon, copies, windows_per_pass):
+    cls = CASES[case][0]
+    with torch.device("meta"):
+        network = cls.build_network(cls.__new__(cls), architecture, horizon)
+    n_parameters = sum(p.numel() for p in network.parameters())
+    return wt.finetuning_plan(n_parameters, cls.bytes_per_window(architecture, horizon), copies, windows_per_pass)
+
+
+@pytest.mark.parametrize("copies", [64, 144])
+def test_networks_of_the_first_round_are_fine_tuned_as_before(case, horizon, copies):
+    windows_per_pass = 1024 if case == "transformer" else 4096  # as in the configs of that round
+    parts, planned = plan_of(case, FIRST_ROUND[case], horizon, copies, windows_per_pass)
+    assert (parts, planned) == ([slice(0, copies)], windows_per_pass)
+
+
+@pytest.mark.parametrize(
+    ("case", "copies", "sizes", "windows_per_pass"),
+    [
+        ("lstm", 64, {64}, 512),
+        ("lstm", 144, {72}, 512),
+        ("transformer", 64, {64}, 256),
+        ("transformer", 144, {72}, 256),
+        ("tide", 64, {21, 22}, 2048),
+        ("tide", 144, {20, 21}, 4096),
+    ],
+)
+def test_large_networks_are_fine_tuned_in_parts(case, copies, sizes, windows_per_pass):
+    parts, planned = plan_of(case, LARGE[case], 96, copies, 4096)
+    assert planned == windows_per_pass
+    assert {part.stop - part.start for part in parts} == sizes
+    assert [i for part in parts for i in range(copies)[part]] == list(range(copies))
+
+
+def in_parts(monkeypatch, case):
+    """Leave room for the parameters of 2 copies only, so that the 4 targets are fine-tuned in 2 parts."""
+    cls, architecture = CASES[case]
+    n_parameters = sum(p.numel() for p in cls.build_network(cls.__new__(cls), architecture, 96).parameters())
+    monkeypatch.setattr(wt, "FINETUNE_PARAMETER_MEMORY", 2.5 * n_parameters * wt.BYTES_PER_PARAMETER)
+
+
+def test_fine_tuning_in_parts_is_like_separate_fits(case, tmp_path, monkeypatch):
+    make(case, 96, tmp_path / "zs").fit([SOURCES])
+    halves = []
+    for i, columns in enumerate(([0, 1], [2, 3])):
+        halves.append(make(case, 96, tmp_path / f"half{i}", tmp_path / "zs"))
+        halves[i].fit([SOURCES, TARGETS[:, columns]])
+    in_parts(monkeypatch, case)
+    parted = make(case, 96, tmp_path / "parted", tmp_path / "zs")
+    parted.fit([SOURCES, TARGETS])
+    for name, value in parted.stacked.items():
+        assert torch.equal(value, torch.cat([half.stacked[name] for half in halves]))
+    log = parted.log["finetune"]
+    assert [part["copies"] for part in log["parts"]] == [2, 2] and log["copies"] == 4
+    for key in ("heldout_mae_before", "heldout_mae_after"):
+        assert log[key] == pytest.approx(np.mean([half.log["finetune"][key] for half in halves]))
+    assert sorted(p.name for p in (tmp_path / "parted").iterdir()) == ["finetuned.pt", "fit_log.json"]
+    again = make(case, 96, tmp_path / "parted", tmp_path / "zs")
+    again._train_on_targets = None  # training would call it
+    again.fit([SOURCES, TARGETS])
+    for name, value in parted.stacked.items():
+        assert torch.equal(again.stacked[name], value)
+
+
+@pytest.mark.parametrize("n_saves", [2, 3, 4, 6, 8, 9])
+def test_fine_tuning_in_parts_resumes(n_saves, tmp_path, monkeypatch):
+    make("tide", 96, tmp_path / "zs").fit([SOURCES])
+    in_parts(monkeypatch, "tide")
+    whole = make("tide", 96, tmp_path / "whole", tmp_path / "zs")
+    whole.fit([SOURCES, TARGETS])
+    save, paths = wt.save_atomic, []
+
+    def killed(obj, path):
+        save(obj, path)
+        paths.append(path.name)
+        # Each part saves 3 states and its result; the last file holds all parts
+        if len(paths) == n_saves:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(wt, "save_atomic", killed)
+    with pytest.raises(KeyboardInterrupt):
+        make("tide", 96, tmp_path / "resumed", tmp_path / "zs").fit([SOURCES, TARGETS])
+    monkeypatch.setattr(wt, "save_atomic", save)
+    resumed = make("tide", 96, tmp_path / "resumed", tmp_path / "zs")
+    resumed.fit([SOURCES, TARGETS])
+    for name, value in whole.stacked.items():
+        torch.testing.assert_close(resumed.stacked[name], value, atol=1e-5, rtol=1e-4)
+    assert sorted(p.name for p in (tmp_path / "resumed").iterdir()) == ["finetuned.pt", "fit_log.json"]
+
+
+class RecordingControl(trial_control.TrialControl):
+    """Records what training reports; stops at a given step."""
+
+    def __init__(self, stop_at=None):
+        super().__init__()
+        self.stop_at, self.reports, self.final, self.checks = stop_at, [], None, 0
+
+    def check_time(self):
+        self.checks += 1
+
+    def report(self, step, error, seconds_per_forecast):
+        assert seconds_per_forecast > 0
+        self.reports.append((step, error))
+        if step == self.stop_at:
+            raise trial_control.TrialStopped(trial_control.STOPPED_EARLY, "test")
+
+    def finish(self, error):
+        self.final = error
+
+
+def test_training_reports_its_held_out_error(case, tmp_path, monkeypatch):
+    """Reports hold the best held-out MAE so far, and do not change the training."""
+    silent = make(case, 96, tmp_path / "silent")
+    silent.fit([SOURCES])
+    control = RecordingControl()
+    with trial_control.activate(control):
+        model = make(case, 96, tmp_path / "zs")
+        model.fit([SOURCES])
+    log = model.log["pretrain"]
+    assert log["history"] == silent.log["pretrain"]["history"]
+    maes = [mae for _, _, mae in log["history"]]
+    assert control.reports == [(20, min(maes[:1])), (40, min(maes[:2]))]
+    assert (control.final, control.checks, control.max_steps) == (min(maes), 60, 60)
+
+    in_parts(monkeypatch, case)
+    control = RecordingControl()
+    with trial_control.activate(control):
+        model = make(case, 96, tmp_path / "fs", tmp_path / "zs")
+        model.fit([SOURCES, TARGETS])
+    assert [step for step, _ in control.reports] == [20, 40, 60, 80, 100]  # 2 parts of 60 steps
+    log = model.log["finetune"]
+    assert control.reports[2][1] == pytest.approx(log["parts"][0]["heldout_mae_after"])
+    assert control.final == pytest.approx(log["heldout_mae_after"])
+
+
+@pytest.mark.parametrize("few_shot", [False, True])
+def test_a_stopped_trial_keeps_its_log(few_shot, tmp_path):
+    folder, data, zero_shot = tmp_path / "fit", [SOURCES], None
+    if few_shot:
+        zero_shot, data = tmp_path / "zs", [SOURCES, TARGETS]
+        make("tide", 96, zero_shot).fit([SOURCES])
+    model = make("tide", 96, folder, zero_shot)
+    with trial_control.activate(RecordingControl(stop_at=40)), pytest.raises(trial_control.TrialStopped):
+        model.fit(data)
+    log = json.loads((folder / "fit_log.json").read_text())
+    assert log["stopped"] == {"outcome": "stopped_early", "reason": "test"}
+    assert log["finetune" if few_shot else "pretrain"]["steps"] == 40
+    assert not (folder / "pretrained.pt").exists() and not (folder / "finetuned.pt").exists()
+
+
+def test_weight_decay_is_a_setting(tmp_path, monkeypatch):
+    used, original = [], torch.optim.AdamW
+
+    def recording_adamw(params, lr, weight_decay):
+        used.append(weight_decay)
+        return original(params, lr=lr, weight_decay=weight_decay)
+
+    monkeypatch.setattr(torch.optim, "AdamW", recording_adamw)
+    make("tide", 96, tmp_path / "default", max_steps=2).fit([SOURCES])
+    make("tide", 96, tmp_path / "zs", max_steps=2, weight_decay=0.1).fit([SOURCES])
+    make("tide", 96, tmp_path / "fs", tmp_path / "zs", max_steps=2, weight_decay=0.001).fit([SOURCES, TARGETS])
+    assert used == [0.01, 0.1, 0.001]
+
+
+@pytest.mark.parametrize("num_layers", [1, 2, 3, 4])
+def test_number_of_layers(case, num_layers, tmp_path):
+    make(case, 96, tmp_path / "zs", max_steps=2, num_layers=num_layers).fit([SOURCES])
+    model = make(case, 96, tmp_path / "fs", tmp_path / "zs", max_steps=2)  # takes the layers from the network
+    model.fit([SOURCES, TARGETS])
+    lookback, covariates, _ = windows(TARGETS, 96)
+    assert model.predict(lookback, covariates, np.arange(4)).shape == (5, 96, 4)
 
 
 def test_future_u_can_be_hidden(case, tmp_path):

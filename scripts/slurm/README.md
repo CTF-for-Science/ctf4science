@@ -22,8 +22,18 @@ $S/submit.py tune tide:zs_h96,fs_PI_h96                              # few-shot 
 $S/submit.py tune lstm:zs_h1 --test-run --time 0:15:00 --budget-minutes 4 --set max_steps=1000   # quick test
 ```
 
-- The walltime is at most 4 h. The tuner's time budget is 15 minutes less, and it starts no trial that would not fit.
-  `n_trials` in a tuning config also limits the number of trials.
+- Every search gets at most 4 h and `n_trials` trials (100 for the tuned models), whichever comes first. The time budget
+  of the trials is 10 minutes less than the walltime. An interrupted search continues with the budget it has left.
+- **Weak trials stop early** (LSTM, Transformer, TiDE). At 20% and 60% of the training steps, a trial goes on only if its
+  held-out MAE is among the best third of the trials that got there. The first 3 trials there always go on. The
+  held-out data are part of the training data, never the validation data.
+- **No trial is lost at the end.** From its second evaluation on, a trial of these models projects when it would finish,
+  validation included, and stops itself if that is too late. The other models start no trial that would not fit
+  (1.2 x the longest trial so far).
+- Stopped trials are never selected, but count as trials. The tuned config lists how many completed, stopped early, ran
+  out of time or failed, and the time and GPU-hours of the search.
+- **Weights:** a search keeps the model weights of its best trial only. Scores, settings and logs of all trials stay in
+  `results/tune_results/.../<run ID>/trials/` and `results/buildings/<model>/validation/<trial>/`.
 - The LSTM, Transformer and TiDE run two trials at once, on 2 GPUs. `--gpus 1 --cpus 4 --mem 20G` runs one at a time.
 - The best config goes to `results/buildings/<model>/tuned/<group>.yaml` once the job has succeeded. To replace an
   existing one, give `--retune`. `--test-run` keeps it in the log folder.

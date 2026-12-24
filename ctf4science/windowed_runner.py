@@ -38,6 +38,7 @@ from typing import Any
 import numpy as np
 import yaml
 
+from ctf4science import trial_control
 from ctf4science.data_module import (
     _covariate_mode,
     _covariate_series,
@@ -653,6 +654,8 @@ def _run_group(task: _Task, name: str, pair_ids: list[int], stage: str = "all") 
         print(f"{name} shard {index}/{count}: {done} of {total} chunks already done", flush=True)
     if work or stage == "fit":
         model = task.model_class(copy.deepcopy(task.config), group)
+        # A tuning trial projects from this number how long its validation will take
+        trial_control.current().n_forecasts = sum((w[1] - w[0]) * (b[1] - b[0]) * len(sets) for sets, w, b in work)
         start = time.perf_counter()
         model.fit(train_data)
         seconds = time.perf_counter() - start
@@ -893,6 +896,46 @@ def _delete_trial_predictions(task: _Task, group_name: str) -> None:
         # A folder that still holds something else is left alone
         with contextlib.suppress(OSError):
             set_dir.rmdir()
+
+
+# Files with model weights or training state, as written by `ctf4science.windowed_training`, finished or not
+_WEIGHTS_NAME = re.compile(r"(pretrained|pretrain_state|finetuned|finetune_state)(_part\d+of\d+)?\.pt(\.tmp\d+)?")
+
+
+def delete_trial_weights(dataset_name: str, model_name: str, batch_id: str) -> None:
+    r"""Delete the model weights of one tuning trial; its scores, settings and logs stay.
+
+    Only files with the names of `ctf4science.windowed_training` in the
+    trial's own ``checkpoint`` folders are deleted, one by one. A trial without
+    a folder has nothing to delete.
+
+    Parameters
+    ----------
+    dataset_name : str
+        Name of the dataset.
+    model_name : str
+        ``model.name`` of the trial's config.
+    batch_id : str
+        ``model.batch_id`` of the trial's config.
+
+    Raises
+    ------
+    ValueError
+        If a folder of the trial really lies somewhere else.
+    """
+    root = _model_root({"dataset": {"name": dataset_name}, "model": {"name": model_name}})
+    trial_dir = root.resolve() / "validation" / _folder_name(batch_id, "model.batch_id")
+    if not trial_dir.is_dir():
+        return
+    for group_dir in trial_dir.iterdir():
+        checkpoint_dir = group_dir / "checkpoint"
+        if not checkpoint_dir.is_dir():
+            continue
+        if checkpoint_dir.resolve() != checkpoint_dir:
+            raise ValueError(f"{checkpoint_dir} is not in the folder of its tuning trial, {trial_dir}")
+        for path in checkpoint_dir.iterdir():
+            if _WEIGHTS_NAME.fullmatch(path.name) and path.is_file() and not path.is_symlink():
+                path.unlink()
 
 
 def _tuning_task(config: dict[str, Any], model_class: type, root: Path) -> _Task:

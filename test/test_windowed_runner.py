@@ -10,6 +10,7 @@ from unittest.mock import patch
 import numpy as np
 import yaml
 
+from ctf4science import trial_control
 from ctf4science import windowed_runner as wr
 from ctf4science.data_module import load_validation_forecast_windows
 from ctf4science.eval_module import evaluate_custom
@@ -338,6 +339,55 @@ class WindowedRunnerTest(unittest.TestCase):
             if name:
                 with self.subTest(run_id=name), self.assertRaisesRegex(ValueError, "folder name"):
                     wr.run_test(self.config("tidy", [3]), Recorder, ["--split", "validation", "--run-id", name])
+
+    def test_delete_trial_weights(self):
+        """Only files with weights are deleted, only in the given trial, and nothing outside of its folder."""
+        validation = self.top / "results" / "bld" / "net" / "validation"
+
+        def make_trial(folder):
+            checkpoint = folder / "zs_h96" / "checkpoint"
+            checkpoint.mkdir(parents=True)
+            for name in (*weights, *others):
+                (checkpoint / name).write_text("content")
+            (folder / "zs_h96" / "fit.json").write_text("{}")
+            return checkpoint
+
+        weights = ["pretrained.pt", "pretrain_state.pt", "finetuned.pt", "finetune_state_part0of3.pt"]
+        weights += ["finetuned_part10of12.pt", "pretrained.pt.tmp123"]
+        others = ["fit_log.json", "other.pt", "pretrained.pt.backup", "my_pretrained.pt"]
+        mine, neighbour = make_trial(validation / "t1"), make_trial(validation / "t10")
+        wr.delete_trial_weights("bld", "net", "t1")
+        self.assertEqual(sorted(p.name for p in mine.iterdir()), sorted(others))
+        self.assertTrue((validation / "t1" / "zs_h96" / "fit.json").exists())
+        self.assertEqual(len(list(neighbour.iterdir())), len(weights) + len(others))
+        wr.delete_trial_weights("bld", "net", "t1")  # again, after an interruption
+        wr.delete_trial_weights("bld", "net", "unknown")
+
+        outside = make_trial(self.top / "elsewhere" / "t4")
+        (validation / "t2").symlink_to(self.top / "elsewhere" / "t4")
+        (validation / "t3").mkdir()
+        (validation / "t3" / "zs_h96").symlink_to(self.top / "elsewhere" / "t4" / "zs_h96")
+        for name in ("t2", "t3"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "not in the folder"):
+                wr.delete_trial_weights("bld", "net", name)
+        for name in ("../elsewhere", "..", "", "/tmp"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "folder name"):
+                wr.delete_trial_weights("bld", "net", name)
+        self.assertEqual(len(list(outside.iterdir())), len(weights) + len(others))
+
+    def test_forecasts_due(self):
+        """During `fit`, a trial's control knows how many forecasts will follow."""
+        seen = []
+
+        class Counting(WeatherModel):
+            def fit(self, train_data):
+                seen.append(trial_control.current().n_forecasts)
+                super().fit(train_data)
+
+        with trial_control.activate(trial_control.TrialControl()):
+            self.quiet(wr.run_validation, self.config("count", 3), Counting)
+        (Path(__file__).parent / "results_manual.yaml").unlink()
+        self.assertEqual(seen, [sum(shape[0] * shape[2] for _, shape, _ in Counting.calls)])
 
     def test_shards(self):
         """Shards predict disjoint buildings; merging them gives the scores of an unsharded run."""

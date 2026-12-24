@@ -8,7 +8,12 @@ defines the network (see `models/generalized_lstm`, `models/generalized_transfor
 
 Zero-shot groups pretrain one network on windows drawn from all source buildings. Few-shot
 groups load that network and fine-tune one copy per target building, all copies in the same
-optimizer step (their parameters are stacked along a leading axis).
+optimizer step (their parameters are stacked along a leading axis). If the copies of a large network
+do not fit into the GPU memory together, fixed parts of the buildings are fine-tuned one after another
+(see `finetuning_plan`).
+
+Within a tuning run, training reports its held-out MAE to `ctf4science.trial_control`, which may stop
+a weak or too slow trial.
 
 PyTorch is not a dependency of ``ctf4science``, so it is imported inside the functions.
 """
@@ -18,10 +23,13 @@ import json
 import os
 import time
 import warnings
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from ctf4science import trial_control
 
 LOOKBACK = 96
 TARGET_CHANNEL = 3
@@ -60,9 +68,17 @@ FINETUNE_DEFAULTS: dict[str, Any] = {
     "holdout_rows": 1344,  # the last 2 weeks of the target data, kept for early stopping
     "holdout_windows": 128,  # per building, evenly spaced
 }
-# Copies x batch size in one pass of fine-tuning (model setting ``windows_per_pass``). Lower it if a large
-# network runs out of GPU memory. Other values change results by rounding only, but training amplifies that.
+# Copies x batch size in one pass of fine-tuning (model setting ``windows_per_pass``). Large networks use less
+# (see `finetuning_plan`). Other values change results by rounding only, but training amplifies that.
 DEFAULT_WINDOWS_PER_PASS = 4096
+
+# GPU memory planned for fine-tuning, for a GPU with 24 GB. The rest is for the data and for fragmentation.
+GIB = 1024**3
+FINETUNE_MEMORY = 20.5 * GIB
+# Part of it that the copies' parameters may take. Every parameter is held 6 times, as float32: its value, gradient,
+# best value, two averages of AdamW, and a copy while a checkpoint is saved.
+FINETUNE_PARAMETER_MEMORY = 12.5 * GIB
+BYTES_PER_PARAMETER = 6 * 4
 
 
 # ----------------------------------------------------------------------------------------
@@ -324,6 +340,56 @@ def stacked_forward(network, params, past, future):
     return torch.stack(outputs)
 
 
+@dataclass(frozen=True)
+class TrainingPart:
+    """Place of the buildings that are fine-tuned together among all buildings (see `finetuning_plan`)."""
+
+    index: int = 0
+    count: int = 1
+    earlier_errors: tuple[float, ...] = ()  # best held-out MAE of each building in the parts before
+
+    def mean_error(self, errors) -> float:
+        """Return the mean over the buildings of the parts before and those of this one, with these `errors`."""
+        return float((sum(self.earlier_errors) + errors.sum()) / (len(self.earlier_errors) + len(errors)))
+
+
+def finetuning_plan(
+    n_parameters: int, bytes_per_window: float, copies: int, windows_per_pass: int
+) -> tuple[list[slice], int]:
+    r"""Divide fine-tuning so that it fits into the GPU memory.
+
+    The plan depends only on the arguments, never on the memory that happens to be free, so that a
+    repeated or resumed run does the same computations.
+
+    Parameters
+    ----------
+    n_parameters : int
+        Parameters of one copy of the network.
+    bytes_per_window : float
+        Memory that a training pass needs per window (see `WindowedNeuralModel.bytes_per_window`).
+    copies : int
+        Buildings to fine-tune.
+    windows_per_pass : int
+        Largest number of windows in one pass; the plan may lower it.
+
+    Returns
+    -------
+    parts : list of slice
+        Buildings that are fine-tuned together. A single part if all copies fit.
+    windows_per_pass : int
+        The given number, halved until a pass fits next to the parameters.
+    """
+    bytes_per_copy = n_parameters * BYTES_PER_PARAMETER
+    copies_that_fit = max(1, int(FINETUNE_PARAMETER_MEMORY // bytes_per_copy))
+    n_parts = -(-copies // copies_that_fit)
+    parts = [slice(int(part[0]), int(part[-1]) + 1) for part in np.array_split(np.arange(copies), n_parts)]
+    largest = max(part.stop - part.start for part in parts)
+    memory = FINETUNE_MEMORY - largest * bytes_per_copy
+    while windows_per_pass > 1 and windows_per_pass * bytes_per_window > memory:
+        windows_per_pass //= 2
+    return parts, windows_per_pass
+
+
 # ----------------------------------------------------------------------------------------
 # Model
 # ----------------------------------------------------------------------------------------
@@ -331,8 +397,9 @@ class WindowedNeuralModel:
     r"""Base class of the generalized LSTM, Transformer and TiDE.
 
     Subclasses set `architecture_keys` (config keys that define the network) and implement
-    `build_network(architecture, horizon)`. The network takes ``(past, future)``, of shapes
-    (B, 96, 6) and (B, horizon, 4) or None, and returns (B, horizon) scaled temperature changes.
+    `build_network(architecture, horizon)` and `bytes_per_window(architecture, horizon)`. The network
+    takes ``(past, future)``, of shapes (B, 96, 6) and (B, horizon, 4) or None, and returns
+    (B, horizon) scaled temperature changes.
 
     Config (``model:``): ``learning_rate`` and ``batch_size`` for both kinds of group, plus any key of
     the defaults above. Zero-shot groups also need the architecture keys; ``future_u: false`` pretrains
@@ -359,16 +426,26 @@ class WindowedNeuralModel:
         """Return the untrained ``torch.nn.Module``."""
         raise NotImplementedError
 
+    @staticmethod
+    def bytes_per_window(architecture: dict[str, Any], horizon: int) -> float:
+        """Return the measured GPU memory that a training pass (forward and backward) needs per window."""
+        raise NotImplementedError
+
     def fit(self, train_data: list[np.ndarray]) -> None:
         """Pretrain on the sources, or fine-tune one copy of the zero-shot network per target building."""
         work_dir = Path(self.group.checkpoint_dir)
-        if self.group.few_shot:
-            self._load_zero_shot(train_data[0])
-            self._finetune(train_data[1], work_dir)
-        else:
-            self._pretrain(train_data[0], work_dir)
-        work_dir.mkdir(parents=True, exist_ok=True)
-        (work_dir / "fit_log.json").write_text(json.dumps(self.log, indent=1))
+        try:
+            if self.group.few_shot:
+                self._load_zero_shot(train_data[0])
+                self._finetune(train_data[1], work_dir)
+            else:
+                self._pretrain(train_data[0], work_dir)
+        except trial_control.TrialStopped as stopped:
+            self.log["stopped"] = {"outcome": stopped.outcome, "reason": str(stopped)}
+            raise
+        finally:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            (work_dir / "fit_log.json").write_text(json.dumps(self.log, indent=1))
 
     def _hyperparameters(self, defaults: dict[str, Any]) -> dict[str, Any]:
         """Return the settings that determine the fit: the defaults, overridden by the config."""
@@ -443,9 +520,24 @@ class WindowedNeuralModel:
             print(f"[pretrain] resuming at step {run['step']}", flush=True)
         earlier = run["elapsed"]
 
+        def goes_on() -> bool:
+            return run["step"] < hp["max_steps"] and run["stale"] < hp["patience"]
+
+        def summary() -> dict[str, Any]:
+            return {
+                "seconds": run["elapsed"],
+                "steps": run["step"],
+                "best_heldout_mae": run["best"],
+                "persistence_heldout_mae": persistence,
+                "history": run["history"],
+            }
+
+        control = trial_control.current()
+        control.begin(hp["max_steps"])
         saved = time.time()
         loss_sum = torch.zeros((), device=device)
-        while run["step"] < hp["max_steps"] and run["stale"] < hp["patience"]:
+        while goes_on():
+            control.check_time()
             generator = step_generator(seed, run["step"], device)
             window = draw_windows(series, train_columns, hp["batch_size"], horizon, generator)
             set_learning_rate(optimizer, run["step"], hp)
@@ -454,8 +546,11 @@ class WindowedNeuralModel:
             if run["step"] % hp["eval_every"] != 0 and run["step"] != hp["max_steps"]:
                 continue
 
+            mean_loss = float(loss_sum) / hp["eval_every"]  # waits for the GPU, so that the time below is right
+            eval_begin = time.time()
             mae = self._eval_network(held_windows)
-            run["history"].append([run["step"], float(loss_sum) / hp["eval_every"], mae])
+            seconds_per_forecast = (time.time() - eval_begin) / len(held_windows)
+            run["history"].append([run["step"], mean_loss, mae])
             loss_sum.zero_()
             if mae < run["best"]:  # False for NaN, so a diverged network is never kept
                 run["best"] = mae
@@ -469,19 +564,16 @@ class WindowedNeuralModel:
                 f"held-out MAE {mae:.4f} K (persistence {persistence:.4f}) {run['elapsed']:.0f}s",
                 flush=True,
             )
+            self.log["pretrain"] = summary()  # kept if the trial is stopped
+            if goes_on():
+                control.report(run["step"], run["best"], seconds_per_forecast)
             if time.time() - saved >= self.checkpoint_seconds:
                 state = {"network": self.network.state_dict(), "optimizer": optimizer.state_dict(), "run": run}
                 save_atomic({"signature": sig, **state}, state_path)
                 saved = time.time()
 
-        log = {
-            "seconds": run["elapsed"],
-            "steps": run["step"],
-            "best_heldout_mae": run["best"],
-            "persistence_heldout_mae": persistence,
-            "history": run["history"],
-        }
-        return run["best_network"], log
+        control.finish(run["best"])
+        return run["best_network"], summary()
 
     def _pretrain_step(self, window, optimizer, grad_clip: float):
         """Take one optimizer step on a batch of windows; returns the loss."""
@@ -512,7 +604,8 @@ class WindowedNeuralModel:
 
     def _use_pretrained(self, state: dict[str, Any]) -> None:
         """Rebuild the network and scaler of a finished pretraining."""
-        self.network = self.build_network(state["architecture"], self.horizon).to(self.device)
+        self.architecture = state["architecture"]
+        self.network = self.build_network(self.architecture, self.horizon).to(self.device)
         self.network.load_state_dict(state["network"])
         self.scaler = Scaler(**state["scaler"])
         self.log["parameters"] = sum(p.numel() for p in self.network.parameters())
@@ -542,27 +635,88 @@ class WindowedNeuralModel:
     def _finetune(self, targets: np.ndarray, work_dir: Path) -> None:
         """Fine-tune one copy of the network per target building, or load them if this was already done."""
         hp = self._hyperparameters(FINETUNE_DEFAULTS)
+        parts, self.windows_per_pass = finetuning_plan(
+            self.log["parameters"],
+            self.bytes_per_window(self.architecture, self.horizon),
+            targets.shape[1],
+            self.windows_per_pass,
+        )
         identity = {"pretrained": self.zero_shot_signature, "training": hp, "data": fingerprint(targets)}
+        # These two only if they differ from the defaults, so that checkpoints from before they existed stay valid
         if self.windows_per_pass != DEFAULT_WINDOWS_PER_PASS:
-            # Only then, so that checkpoints from before this setting existed stay valid
             identity["windows_per_pass"] = self.windows_per_pass
+        if len(parts) > 1:
+            identity["parts"] = len(parts)
         sig = signature(identity)
         seed_everything(hp["seed"])
         finished_path = work_dir / "finetuned.pt"
         finished = load_state(finished_path, sig, self.device)
+        part_paths = []
+        if len(parts) > 1:
+            part_paths = [work_dir / f"finetuned_part{i}of{len(parts)}.pt" for i in range(len(parts))]
+        state_path = work_dir / "finetune_state.pt"
         if finished is None:
-            state_path = work_dir / "finetune_state.pt"
-            params, log = self._train_on_targets(targets, hp, state_path, sig)
+            if part_paths:
+                params, log = self._finetune_in_parts(targets, parts, part_paths, hp, sig)
+            else:
+                params, log, _ = self._train_on_targets(targets, hp, state_path, sig, TrainingPart())
             finished = {"signature": sig, "params": params, "log": log}
             save_atomic(finished, finished_path)
-            state_path.unlink(missing_ok=True)
         else:
             print(f"[finetune] already finished: {finished_path}", flush=True)
+        for path in (state_path, *part_paths):
+            path.unlink(missing_ok=True)
         self.stacked = finished["params"]
         self.log["finetune"] = finished["log"]
 
-    def _train_on_targets(self, targets, hp, state_path: Path, sig: str):
-        """Run the training loop of all copies; returns their best parameters and the log."""
+    def _finetune_in_parts(
+        self, targets: np.ndarray, parts: list[slice], paths: list[Path], hp: dict[str, Any], sig: str
+    ):
+        """Fine-tune the buildings in `parts` one part after another; returns the parameters of all, and the log.
+
+        A finished part waits in its file of `paths`, so that the GPU memory is free for the next one.
+        """
+        import torch
+
+        logs, errors = [], []
+        for index, (columns, path) in enumerate(zip(parts, paths)):
+            state_path = path.with_name(path.name.replace("finetuned", "finetune_state"))
+            finished = load_state(path, sig, "cpu")
+            if finished is None:
+                print(f"[finetune] part {index + 1} of {len(parts)}: buildings {columns.start} to {columns.stop - 1}")
+                place = TrainingPart(index, len(parts), tuple(errors))
+                params, log, best = self._train_on_targets(targets[:, columns], hp, state_path, sig, place)
+                finished = {"signature": sig, "params": params, "log": log, "best": best.cpu()}
+                save_atomic(finished, path)
+                del params
+            state_path.unlink(missing_ok=True)
+            logs.append(finished["log"])
+            errors += finished["best"].tolist()
+            del finished
+            torch.cuda.empty_cache()
+
+        stacked = {
+            name: torch.empty((targets.shape[1], *value.shape), dtype=value.dtype, device=self.device)
+            for name, value in self.network.named_parameters()
+        }
+        for path, columns in zip(paths, parts):
+            params = load_state(path, sig, self.device)["params"]
+            for name, value in params.items():
+                stacked[name][columns] = value
+            del params
+        copies = [log["copies"] for log in logs]
+        log = {
+            "seconds": sum(log["seconds"] for log in logs),
+            "steps": max(log["steps"] for log in logs),
+            "copies": sum(copies),
+            "heldout_mae_before": float(np.average([log["heldout_mae_before"] for log in logs], weights=copies)),
+            "heldout_mae_after": float(np.average([log["heldout_mae_after"] for log in logs], weights=copies)),
+            "parts": logs,
+        }
+        return stacked, log
+
+    def _train_on_targets(self, targets, hp, state_path: Path, sig: str, part: TrainingPart):
+        """Run the training loop of all copies; returns their best parameters, the log and their best held-out MAEs."""
         import torch
 
         begin = time.time()
@@ -587,12 +741,13 @@ class WindowedNeuralModel:
         optimizer = torch.optim.AdamW(params.values(), lr=hp["learning_rate"], weight_decay=hp["weight_decay"])
 
         before = self._eval_copies(params, held_windows)
+        heldout_mae_before = float(before.mean())
         run = {
             "step": 0,
             "best": before,  # per copy, as is `stale`: every copy has its own early stopping
             "best_params": copy_tensors(params),
             "stale": torch.zeros(copies, dtype=torch.long, device=device),
-            "history": [[0, float(before.mean())]],
+            "history": [[0, heldout_mae_before]],
             "elapsed": 0.0,
         }
         state = load_state(state_path, sig, device)
@@ -605,8 +760,27 @@ class WindowedNeuralModel:
             print(f"[finetune] resuming at step {run['step']}", flush=True)
         earlier = run["elapsed"]
 
+        def goes_on() -> bool:
+            return run["step"] < hp["max_steps"] and bool((run["stale"] < hp["patience"]).any())
+
+        def summary() -> dict[str, Any]:
+            return {
+                "seconds": run["elapsed"],
+                "steps": run["step"],
+                "copies": copies,
+                "heldout_mae_before": heldout_mae_before,
+                "heldout_mae_after": float(run["best"].mean()),
+                "history": run["history"],
+            }
+
+        # Progress counts the steps of all parts. The reported error is that of the buildings trained so far.
+        control = trial_control.current()
+        earlier_steps, is_last = part.index * hp["max_steps"], part.index == part.count - 1
+        control.begin(part.count * hp["max_steps"])
+        seconds_per_forecast = 0.0
         saved = time.time()
-        while run["step"] < hp["max_steps"] and bool((run["stale"] < hp["patience"]).any()):
+        while goes_on():
+            control.check_time()
             # All buildings use the same start times, so the draw does not depend on the sharding.
             generator = step_generator(hp["seed"], run["step"], device)
             starts = torch.randint(n_starts, (hp["batch_size"],), generator=generator, device=device)
@@ -616,6 +790,7 @@ class WindowedNeuralModel:
             if run["step"] % hp["eval_every"] != 0 and run["step"] != hp["max_steps"]:
                 continue
 
+            eval_begin = time.time()
             mae = self._eval_copies(params, held_windows)
             improved = (mae < run["best"]) & (run["stale"] < hp["patience"])
             run["best"] = torch.where(improved, mae, run["best"])
@@ -623,27 +798,28 @@ class WindowedNeuralModel:
             for name, value in params.items():
                 run["best_params"][name][improved] = value.detach()[improved]
             run["history"].append([run["step"], float(run["best"].mean())])
+            seconds_per_forecast = (time.time() - eval_begin) / (copies * len(held_starts))
             run["elapsed"] = earlier + time.time() - begin
             print(
                 f"[finetune] step {run['step']}/{hp['max_steps']} held-out MAE now {float(mae.mean()):.4f}, "
-                f"best per building {float(run['best'].mean()):.4f}, before {float(before.mean()):.4f} K; "
+                f"best per building {float(run['best'].mean()):.4f}, before {heldout_mae_before:.4f} K; "
                 f"{int(improved.sum())}/{copies} improved; {run['elapsed']:.0f}s",
                 flush=True,
             )
+            self.log["finetune"] = summary()  # kept if the trial is stopped
+            if goes_on():
+                control.report(earlier_steps + run["step"], part.mean_error(run["best"]), seconds_per_forecast)
             if time.time() - saved >= self.checkpoint_seconds:
                 state = {"params": copy_tensors(params), "optimizer": optimizer.state_dict(), "run": run}
                 save_atomic({"signature": sig, **state}, state_path)
                 saved = time.time()
 
-        log = {
-            "seconds": run["elapsed"],
-            "steps": run["step"],
-            "copies": copies,
-            "heldout_mae_before": float(before.mean()),
-            "heldout_mae_after": float(run["best"].mean()),
-            "history": run["history"],
-        }
-        return run["best_params"], log
+        if is_last:
+            control.finish(part.mean_error(run["best"]))
+        else:
+            # The other parts are still to come, even if this one ended before its last step
+            control.report(earlier_steps + hp["max_steps"], part.mean_error(run["best"]), seconds_per_forecast)
+        return run["best_params"], summary(), run["best"]
 
     def _finetune_step(self, params, windows, optimizer, grad_clip: float) -> None:
         """Take one optimizer step for every copy, each on its own `windows` (copies, batch, length, 5)."""
