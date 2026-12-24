@@ -19,7 +19,7 @@ and lives in `ctf4science/windowed_training.py`; this folder only defines the ne
 - **Without future `u`:** set `future_u: false` in the zero-shot config. Fine-tuning inherits it.
 - Training resumes from `checkpoint/pretrain_state.pt` or `finetune_state.pt` after a preemption.
 
-Fixed settings (the tuned ones are in `tuning_config/`; defaults for training are at the top of `windowed_training.py`):
+Fixed settings (defaults for training are at the top of `windowed_training.py`):
 
 | Setting | Value | Reason |
 |---|---|---|
@@ -32,6 +32,19 @@ Fixed settings (the tuned ones are in `tuning_config/`; defaults for training ar
 | reversible instance norm | off | inputs and outputs are already relative to the last seen temperature |
 | dropout | none | Thermal-GEMs selected 0 to 0.04; there are millions of training windows |
 | loss | mean absolute error | the tuning metric; squared error follows the extreme temperatures of the PRBS and ramp sources |
+
+## Tuning
+
+Random search, at most 100 trials and 4 h on 2 GPUs per fit group. Weak trials are stopped early. Learning rate and weight
+decay are sampled log-uniformly.
+
+| Setting | Zero-shot (`zs_*`) | Few-shot (`fs_*`) |
+|---|---|---|
+| `num_layers` | 1, 2, 3, 4 | from the zero-shot network |
+| `hidden_size` | 128, 256, 512, 1024 | from the zero-shot network |
+| `learning_rate` | 1e-4 to 1e-2 | 1e-5 to 1e-2 |
+| `batch_size` | 32, 64, 128, 256, 512 | 32, 64, 128, 256 |
+| `weight_decay` | 1e-4 to 1e-1 | 1e-4 to 1e-1 |
 
 ## Usage
 

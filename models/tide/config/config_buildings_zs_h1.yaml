@@ -7,6 +7,7 @@ model:
   hidden_size: 256  # placeholder until tuned
   learning_rate: 0.001  # placeholder until tuned
   batch_size: 256  # placeholder until tuned
+  weight_decay: 0.01  # placeholder until tuned
   temporal_width: 4
   decoder_output_dim: 8
   temporal_hidden: 128

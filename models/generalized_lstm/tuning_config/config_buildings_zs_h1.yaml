@@ -3,23 +3,29 @@ dataset:
   pair_id: [1]  # pair 2 has the same validation data
 model:
   name: GeneralizedLSTM
-  num_layers: 3
   max_steps: 40000
   patience: 10
   seed: 0
   tuning_subset: true
   validation_stride: 25
-  n_trials: 30  # fewer if the time budget runs out first
+  n_trials: 100  # fewer if the time budget runs out first
   predict_windows: 512
   predict_buildings: 48
 hyperparameters:
+  num_layers:
+    type: choice
+    choices: [1, 2, 3, 4]
   hidden_size:
     type: choice
-    choices: [64, 128, 256]
+    choices: [64, 128, 256, 512]
   learning_rate:
     type: loguniform
-    lower_bound: 0.00010
-    upper_bound: 0.003
+    lower_bound: 0.0001
+    upper_bound: 0.01
   batch_size:
     type: choice
-    choices: [64, 128, 256]
+    choices: [32, 64, 128, 256, 512]
+  weight_decay:
+    type: loguniform
+    lower_bound: 0.0001
+    upper_bound: 0.1

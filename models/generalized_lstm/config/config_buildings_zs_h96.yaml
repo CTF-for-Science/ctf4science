@@ -6,7 +6,8 @@ model:
   hidden_size: 128  # placeholder until tuned
   learning_rate: 0.001  # placeholder until tuned
   batch_size: 256  # placeholder until tuned
-  num_layers: 3
+  weight_decay: 0.01  # placeholder until tuned
+  num_layers: 3  # placeholder until tuned
   max_steps: 40000
   patience: 10
   seed: 0
