@@ -8,7 +8,8 @@ everything else happens here, so that every model is trained and scored on the s
 * `run_profile`: timings of ``fit`` and ``predict`` on a small slice of the tuning split.
 
 Pairs that share training files and horizon form a fit group (`FitGroup`): the model is fitted once and
-predicts each pair separately. Predictions are written chunk by chunk, and finished chunks are skipped, so a
+predicts each pair separately. A class with ``fit_each_pair = True`` instead gets a fresh fit for each pair.
+Predictions are written chunk by chunk, and finished chunks are skipped, so a
 requeued job continues where it stopped.
 
 Command-line options of ``run.py`` (read by `run_test`)::
@@ -85,6 +86,7 @@ class FitGroup:
     ----------
     name : str
         ``zs_h1``, ``zs_h96``, ``fs_PI_h1``, ``fs_RW_h1``, ``fs_PI_h96`` or ``fs_RW_h96``.
+        For models that fit each pair separately, the name ends in ``_pair{id}``.
     pair_ids : list of int
         Pairs predicted with the fitted model.
     horizon : int
@@ -140,6 +142,10 @@ class _Task:
     @property
     def model_config(self) -> dict[str, Any]:
         return self.config["model"]
+
+    @property
+    def fit_each_pair(self) -> bool:
+        return getattr(self.model_class, "fit_each_pair", False)
 
 
 # ---------------------------------------------------------------------------
@@ -213,7 +219,7 @@ def _positive_int(config: dict[str, Any], key: str, default: int) -> int:
 # ---------------------------------------------------------------------------
 # Fit groups and data
 # ---------------------------------------------------------------------------
-def group_pairs(dataset_name: str, pair_ids: list[int]) -> list[tuple[str, list[int]]]:
+def group_pairs(dataset_name: str, pair_ids: list[int], *, fit_each_pair: bool = False) -> list[tuple[str, list[int]]]:
     r"""Sort pairs into fit groups: pairs with the same training files and horizon share a group.
 
     Parameters
@@ -222,6 +228,8 @@ def group_pairs(dataset_name: str, pair_ids: list[int]) -> list[tuple[str, list[
         Name of a windowed dataset.
     pair_ids : list of int
         Pairs to group.
+    fit_each_pair : bool, optional
+        Place each pair in its own group instead of grouping by training files and horizon.
 
     Returns
     -------
@@ -232,14 +240,15 @@ def group_pairs(dataset_name: str, pair_ids: list[int]) -> list[tuple[str, list[
     groups: dict[str, list[int]] = {}
     for pair_id in pair_ids:
         pair = _get_windowed_pair(config, dataset_name, pair_id)
-        name = _group_name(pair)
+        name = _group_name(pair, fit_each_pair=fit_each_pair)
         groups.setdefault(name, []).append(pair_id)
     return sorted(groups.items(), key=lambda item: not item[0].startswith("zs_"))
 
 
-def _group_name(pair: dict[str, Any]) -> str:
+def _group_name(pair: dict[str, Any], *, fit_each_pair: bool = False) -> str:
     excitation = _excitation(pair)
-    return f"zs_h{pair['horizon']}" if excitation is None else f"fs_{excitation}_h{pair['horizon']}"
+    base = f"zs_h{pair['horizon']}" if excitation is None else f"fs_{excitation}_h{pair['horizon']}"
+    return f"{base}_pair{pair['id']}" if fit_each_pair else base
 
 
 def _excitation(pair: dict[str, Any]) -> str | None:
@@ -393,7 +402,12 @@ def _load_group_data(task: _Task, pair_ids: list[int], need_eval: bool = True, n
 def _data_files(task: _Task, group_name: str) -> dict[str, list[int]]:
     r"""Return size and modification time of the data files that a fit group reads."""
     data_dir = top_dir / "data" / task.dataset_name
-    pairs = [p for p in task.dataset_config["pairs"] if "horizon" in p and _group_name(p) == group_name]
+    # Rescoring has the recorded group name but does not instantiate a model.
+    pairs = [
+        p
+        for p in task.dataset_config["pairs"]
+        if "horizon" in p and group_name in (_group_name(p), _group_name(p, fit_each_pair=True))
+    ]
     names = set()
     for p in pairs:
         names |= {f"train/{f}" for f in p["train"]}
@@ -458,7 +472,7 @@ def _zero_shot_dir(task: _Task, group_name: str) -> Path | None:
     and profiling, the best tuning trial of the zero-shot group (see
     `tuned_config_path`).
     """
-    if group_name.startswith("zs_"):
+    if task.fit_each_pair or group_name.startswith("zs_"):
         return None
     explicit = task.model_config.get("zero_shot_checkpoint_dir")
     if explicit is not None:
@@ -613,6 +627,9 @@ def _run_group(task: _Task, name: str, pair_ids: list[int], stage: str = "all") 
     group_dir = task.root / name
     _check_fingerprint(task, group_dir, name)
     shard_dir = group_dir / f"shard_{index}of{count}"
+    if task.fit_each_pair and task.split == "tuning" and (shard_dir / f"errors_pair{pair_ids[0]}.npz").is_file():
+        # The completed trial may have deleted its predictions, but its error sums still suffice for scoring.
+        return
     few_shot = name.startswith("fs_")
     # All shards of a zero-shot group share one model; a few-shot model is fitted to the shard's own targets
     checkpoint_dir = (shard_dir if few_shot and count > 1 else group_dir) / "checkpoint"
@@ -688,6 +705,8 @@ def _merge_group(task: _Task, name: str, pair_ids: list[int], count: int) -> dic
         missing = [str(p) for p in paths if not p.exists()]
         if missing:
             raise FileNotFoundError(f"{name}: {len(missing)} of {count} shards are not finished, e.g. {missing[0]}")
+        if task.fit_each_pair:
+            _check_fingerprint(task, group_dir, name)
         shards = []
         for path in paths:
             with np.load(path) as f:
@@ -705,11 +724,17 @@ def _plan(task: _Task, pair_ids: list[int]) -> tuple[list[tuple[str, list[int]]]
     A model with ``setting_independent = True`` forecasts few-shot pairs
     exactly as zero-shot ones, so those take the scores of their zero-shot twin.
     """
-    if getattr(task.model_class, "setting_independent", False):
+    if task.fit_each_pair:
+        combined_groups = {_group_name(pair) for pair in task.dataset_config["pairs"] if "horizon" in pair}
+        if any((task.root / group / "fingerprint.json").is_file() for group in combined_groups):
+            new_name = "model.batch_id" if task.split == "tuning" else "--run-id"
+            raise ValueError(f"{task.root} contains earlier combined fits. Use a new {new_name} for per-pair fits.")
+        source = {p: p for p in pair_ids}
+    elif getattr(task.model_class, "setting_independent", False):
         source = {p: _zero_shot_twin(task.dataset_config, task.dataset_name, p) for p in pair_ids}
     else:
         source = {p: p for p in pair_ids}
-    return group_pairs(task.dataset_name, sorted(set(source.values()))), source
+    return group_pairs(task.dataset_name, sorted(set(source.values())), fit_each_pair=task.fit_each_pair), source
 
 
 # ---------------------------------------------------------------------------
@@ -1002,6 +1027,21 @@ def run_profile(config_path: str | Path, ModelClass: type, argv: Sequence[str] |
             print(json.dumps(report, indent=2))
             print(f"Wrote {path}", flush=True)
             reports.append(report)
+        if task.fit_each_pair and args.output and len(reports) > 1:
+            # Slurm publishes the explicit output path for its whole submission bundle.
+            estimates = {
+                stride: sum(report["estimated_test_predict_seconds"][stride] for report in reports)
+                for stride in reports[0]["estimated_test_predict_seconds"]
+            }
+            summary = {
+                "model": task.model_config["name"],
+                "fit_seconds": sum(report["fit_seconds"] for report in reports),
+                "test_stride": reports[0]["test_stride"],
+                "estimated_test_predict_seconds": estimates,
+                "reports": reports,
+            }
+            _write_atomic(Path(args.output), json.dumps(summary, indent=2).encode())
+            print(f"Wrote {args.output}", flush=True)
     return reports
 
 

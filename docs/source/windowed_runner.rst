@@ -19,6 +19,7 @@ Optional class attributes:
 * ``needs_starts = True``: ``predict`` also gets the keyword ``starts``, an integer array ``(w,)`` with the step of each window's first forecast row, where a step is the CSV ``time`` divided by 900 s.
 * ``shares_context = True``: pairs of a group with identical lookback windows (exact and noisy weather) are forecast by one call of ``predict``. ``covariates`` is then a list with one array per pair and ``predict`` returns a list of forecasts in the same order. With only one forecast due, for example when a run resumes, single arrays are used as usual, so the model must handle both.
 * ``setting_independent = True``: the model does not use the training data, so few-shot pairs take the scores of the matching zero-shot pairs.
+* ``fit_each_pair = True``: each pair gets a separate fit using its allowed training data, even when it could share a group. The group name ends in ``_pair<id>`` and each fit starts independently with ``zero_shot_dir=None``.
 
 Fit groups
 ----------
@@ -56,6 +57,7 @@ Each function is called from a script in the model's folder, with the config pat
 
 ``run_profile(config_path, ModelClass)``, called by ``run_profile.py``
    Times ``fit`` and ``predict`` on a small slice (``--sources``, ``--buildings``, ``--windows``; 0 means all) and writes ``results/buildings/<model>/profile/<group>.json``.
+   When profiling multiple independently fitted pairs with ``--output``, the named file contains the total times and the individual reports.
 
 Large runs
 ----------

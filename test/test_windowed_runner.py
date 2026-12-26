@@ -75,6 +75,23 @@ class WeatherModel(Recorder):
         return base if covariates is None else base + 0.1 * covariates[..., 2]
 
 
+class PairwiseModel(WeatherModel):
+    """Acts like a model with an independently fitted context for every task."""
+
+    fit_each_pair = True
+    fitted: ClassVar[list] = []
+
+    def fit(self, train_data):
+        assert len(self.group.pair_ids) == 1
+        assert self.group.zero_shot_dir is None
+        super().fit(train_data)
+        self.fitted.append((self.group, tuple(float(a[0, 0, TARGET]) for a in train_data)))
+
+    def predict(self, lookback, covariates, buildings):
+        assert not isinstance(covariates, list)
+        return super().predict(lookback, covariates, buildings)
+
+
 class WindowedRunnerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -132,8 +149,9 @@ class WindowedRunnerTest(unittest.TestCase):
         cls.temp_dir.cleanup()
 
     def setUp(self):
-        for cls in (Recorder, WeatherModel):
+        for cls in (Recorder, WeatherModel, PairwiseModel):
             cls.calls, cls.fits = [], []
+        PairwiseModel.fitted = []
 
     def config(self, name, pair_id, **model):
         path = self.top / f"{name}.yaml"
@@ -162,6 +180,82 @@ class WindowedRunnerTest(unittest.TestCase):
             },
         )
         self.assertTrue(all(name.startswith("zs") for name, _ in groups[:2]))
+
+    def test_pairwise_fits_and_resume(self):
+        args = ["--split", "validation", "--subset", "--run-id", "pairwise"]
+        root = self.quiet(wr.run_test, self.config("pairwise", 10), PairwiseModel, args)
+        self.assertEqual([group.pair_ids for group, _ in PairwiseModel.fitted], [[10]])
+
+        config = self.config("pairwise", "all")
+        self.quiet(wr.run_test, config, PairwiseModel, args)
+        fitted = {group.pair_ids[0]: (group, data) for group, data in PairwiseModel.fitted}
+        self.assertEqual(len(PairwiseModel.fitted), 12)
+        self.assertEqual(set(fitted), set(range(1, 13)))
+        self.assertEqual(fitted[10][1], fitted[12][1])  # Exact and noisy use the same labeled training inputs.
+        self.assertNotEqual(fitted[10][0].checkpoint_dir, fitted[12][0].checkpoint_dir)
+        self.assertNotEqual(self.scores(root, 10), self.scores(root, 12))
+        for pair, (group, _) in fitted.items():
+            saved = yaml.safe_load((root / f"pair{pair}" / "config.yaml").read_text())["run"]
+            self.assertEqual(saved["group"], group.name)
+            self.assertTrue(group.name.endswith(f"_pair{pair}"))
+            self.assertTrue((group.checkpoint_dir.parent / "fit.json").is_file())
+        self.assertEqual(set(rescore(root, stride=998)), set(range(1, 13)))
+
+        PairwiseModel.fitted, PairwiseModel.calls = [], []
+        self.quiet(wr.run_test, config, PairwiseModel, args)
+        self.assertEqual((PairwiseModel.fitted, PairwiseModel.calls), ([], []))
+        saved_noisy = next((root / fitted[12][0].name).rglob("w*.npy"))
+        saved_noisy.unlink()
+        self.quiet(wr.run_test, config, PairwiseModel, args)
+        self.assertEqual([group.pair_ids for group, _ in PairwiseModel.fitted], [[12]])
+        self.assertEqual(len(PairwiseModel.calls), 1)
+
+    def test_pairwise_shards_and_legacy_run_guard(self):
+        config = self.config("pair_shards", [3, 5, 9, 11])
+        args = ["--split", "validation", "--subset", "--run-id"]
+        old = self.quiet(wr.run_test, config, WeatherModel, [*args, "combined"])
+        before = (old / "pair3" / "config.yaml").read_bytes()
+        with self.assertRaisesRegex(ValueError, "earlier combined fits.*new --run-id"):
+            self.quiet(wr.run_test, config, PairwiseModel, [*args, "combined"])
+        self.assertEqual(before, (old / "pair3" / "config.yaml").read_bytes())
+        self.assertEqual(set(rescore(old, stride=998)), {3, 5, 9, 11})
+
+        zero_shot = self.config("pair_shards", [3, 5])
+        sharded = [*args, "sharded"]
+        self.quiet(wr.run_test, zero_shot, PairwiseModel, [*sharded, "--stage", "fit"])
+        self.assertEqual([group.pair_ids for group, _ in PairwiseModel.fitted], [[3], [5]])
+        for shard in range(2):
+            self.quiet(wr.run_test, zero_shot, PairwiseModel, [*sharded, "--stage", "predict", "--shard", f"{shard}/2"])
+        few_shot = self.config("pair_shards", [9, 11])
+        for shard in range(2):
+            self.quiet(wr.run_test, few_shot, PairwiseModel, [*sharded, "--shard", f"{shard}/2"])
+        config = self.config("pair_shards", [3, 5, 9, 11])
+        root = self.quiet(wr.run_test, config, PairwiseModel, [*sharded, "--merge", "2"])
+        for pair in (3, 5, 9, 11):
+            self.assertEqual(self.scores(root, pair), self.scores(old, pair))
+        mismatch = self.config("pair_shards", [3], predict_windows=1)
+        with self.assertRaisesRegex(ValueError, "changed: model"):
+            self.quiet(wr.run_test, mismatch, PairwiseModel, [*sharded, "--merge", "2"])
+
+    def test_pairwise_tuning_and_profile(self):
+        config = self.config("pair_tuning", [3, 5], batch_id="pairwise")
+        results_file = Path(__file__).parent / "results_pairwise.yaml"
+        self.addCleanup(results_file.unlink, missing_ok=True)
+        tuned = self.quiet(wr.run_validation, config, PairwiseModel)
+        self.assertEqual([group.pair_ids for group, _ in PairwiseModel.fitted], [[3], [5]])
+        self.assertEqual(self.quiet(wr.run_validation, config, PairwiseModel), tuned)
+        self.assertEqual(len(PairwiseModel.fitted), 2)  # Completed trials retain the error sums after cleanup.
+
+        profile_path = self.top / "pair-profile.json"
+        reports = self.quiet(wr.run_profile, config, PairwiseModel, ["--windows", "3", "--output", str(profile_path)])
+        self.assertEqual([r["pair_ids"] for r in reports], [[3], [5]])
+        self.assertEqual([r["predict_covariate_sets"] for r in reports], [1, 1])
+        summary = json.loads(profile_path.read_text())
+        self.assertEqual(summary["reports"], reports)
+        self.assertEqual(summary["fit_seconds"], sum(r["fit_seconds"] for r in reports))
+        for report in reports:
+            path = profile_path.with_stem(f"{profile_path.stem}_{report['group']}")
+            self.assertEqual(json.loads(path.read_text()), report)
 
     def test_persistence_mase_is_one(self):
         """Persistence has a MASE of exactly 1 on every pair, in tuning and in the full evaluation."""
