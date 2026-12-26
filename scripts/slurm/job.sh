@@ -3,16 +3,18 @@
 #   --threads N            threads per process (default: SLURM_CPUS_PER_TASK)
 #   --data-cache           keep one copy of the source file on the node's own disk, shared by the trials of a tuning job
 #   --publish FILE TARGET  copy a result to its final place, only after the Python process has succeeded
+#   --tuned-config FILE KEYS RESOLVER  apply the saved best settings just before the run
 # The word SHARD in an argument is replaced by the index of the array task.
 set -euo pipefail
 
 threads=${SLURM_CPUS_PER_TASK:-1}
-source_file="" target="" data_cache=""
+source_file="" target="" data_cache="" tuned_config="" keep_settings="" resolver=""
 while [[ $1 == --* ]]; do
     case $1 in
         --threads) threads=$2; shift 2 ;;
         --data-cache) data_cache=1; shift ;;
         --publish) source_file=$2 target=$3; shift 3 ;;
+        --tuned-config) tuned_config=$2 keep_settings=$3 resolver=$4; shift 4 ;;
         *) echo "job.sh: unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -42,6 +44,12 @@ export NO_PROXY=$no_proxy grpc_proxy=""
 echo "=== $(date '+%F %T') job $SLURM_JOB_ID${SLURM_ARRAY_TASK_ID:+ task $SLURM_ARRAY_TASK_ID} on $(hostname -s)," \
     "restart ${SLURM_RESTART_COUNT:-0}, ${SLURM_CPUS_PER_TASK:-1} CPUs, GPU ${CUDA_VISIBLE_DEVICES:-none}"
 cd "$folder"
+if [[ -n $tuned_config ]]; then
+    resolved=$(mktemp "$TMPDIR/ctfb-full-$SLURM_JOB_ID.XXXXXXXX.yaml")
+    scratch+=("$resolved")
+    .venv/bin/python "$resolver" "${args[0]}" "$tuned_config" "$keep_settings" "$resolved"
+    args[0]=$resolved
+fi
 echo "=== $script ${args[*]}"
 status=0
 # In the background, because bash handles a signal (preemption, scancel) only between foreground commands

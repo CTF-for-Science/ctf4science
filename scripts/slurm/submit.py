@@ -163,6 +163,11 @@ class Submission:
         self.jobs: list[Job] = []
         self.files: dict[Path, dict[str, Any]] = {}
         self.notes: list[str] = []
+        self.tune_jobs = {}
+        for manifest in args.tune_from or []:
+            for job in json.loads(manifest.read_text())["jobs"]:
+                if job["stage"] == "tune":
+                    self.tune_jobs[job["model"], job["group"]] = job
         self.selected = select(self.settings, args.targets, args.mode)
         self.providers: dict[tuple[str, str], Job] = {}  # job that makes the zero-shot model of (model, group)
         for model, group in self.selected:
@@ -293,8 +298,15 @@ class Submission:
         config = self._config(model, group, "config")
         name = config["model"]["name"]
         tuned = tuned_path(name, group)
-        if tuned.exists():
-            command_line_keys = [item.partition("=")[0] for item in self.args.set or []]
+        command_line_keys = [item.partition("=")[0] for item in self.args.set or []]
+        queued_tune = self.tune_jobs.get((model, group))
+        job_options = []
+        if queued_tune:
+            job_options = ["--tuned-config", queued_tune["best"], ",".join(command_line_keys), str(HERE / "resolve_config.py")]
+            self.notes.append(f"{model}:{group}: tuned settings from job {queued_tune['id']}")
+        elif self.args.tune_from:
+            raise UserError(f"{model}:{group}: no production tuning job in the supplied manifests")
+        elif tuned.exists():
             tuned_settings = yaml.safe_load(tuned.read_text())["model"]
             config["model"] = apply_tuned(config["model"], tuned_settings, command_line_keys)
             self.notes.append(f"{model}:{group}: tuned settings from {tuned}")
@@ -312,7 +324,9 @@ class Submission:
         after: list[Job | str] = []
         if few_shot:
             after = self._zero_shot(model, group, config, root / zero_shot_twin(group) / "fit.json")
-        base = [str(folder), "run.py", str(self._save_config(model, group, config)), "--run-id", self.run_id]
+        if queued_tune and not Path(queued_tune["best"]).is_file():
+            after.append(queued_tune["id"])
+        base = [*job_options, str(folder), "run.py", str(self._save_config(model, group, config)), "--run-id", self.run_id]
         base += ["--split", "validation", "--subset"] if self.args.rehearse else ["--split", "test", "--allow-test"]
         prefix = f"ctfb-{model}-{label}"
         if not few_shot:
@@ -434,14 +448,18 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--submit-full", action="store_true", help="really submit: READS THE PRIVATE YEAR-2 DATA")
     group.add_argument("--rehearse", action="store_true", help="same chain on Oct-Dec data of the tuning buildings")
     group.add_argument("--allow-untuned", action="store_true", help="use config/ for groups without a tuned config")
+    group.add_argument(
+        "--tune-from", action="append", type=Path, metavar="JOBS_JSON",
+        help="wait for matching jobs in a tuning submission and use their exact saved settings",
+    )
     return parser
 
 
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    if args.mode != "full" and (args.submit_full or args.rehearse or args.allow_untuned):
-        parser.error("--submit-full, --rehearse and --allow-untuned belong to full mode")
+    if args.mode != "full" and (args.submit_full or args.rehearse or args.allow_untuned or args.tune_from):
+        parser.error("--submit-full, --rehearse, --allow-untuned and --tune-from belong to full mode")
     if args.submit_full and args.rehearse:
         parser.error("--submit-full and --rehearse exclude each other")
     if args.mode != "tune" and (args.budget_minutes or args.retune or args.test_run):

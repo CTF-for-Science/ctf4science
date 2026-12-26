@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts" / "slurm"))
 
 import yaml
+from resolve_config import resolve_config
 from status import tune_score
 from submit import GROUPS, Submission, apply_tuned, build_parser, load_resources, minutes, model_config_path, select
 
@@ -34,18 +35,19 @@ def test_tuned_weight_decay_and_layers_reach_the_full_run():
 
 def test_every_tuned_model_gets_the_same_time():
     models = load_resources()["models"]
-    for name in ("arx", "sindyc", "lstm", "transformer", "tide"):
+    cpu = ("arx", "sindyc", "wsindyc")
+    for name in (*cpu, "lstm", "transformer", "tide"):
         tune = load_resources()["defaults"]["tune"] | models[name]["tune"]
         assert minutes(tune["time"]) == 240
-        assert tune.get("gpus", 0) == (0 if name in ("arx", "sindyc") else 2)
+        assert tune.get("gpus", 0) == (0 if name in cpu else 2)
 
 
-def test_both_tabpfn_variants_are_selectable_when_initialized():
+def test_model_variants_are_selectable_when_initialized():
     settings = load_resources()
-    if not (Path(__file__).parents[1] / "models/ctftabpfn/run.py").exists():
-        # Main repositories checked out without Git submodules have no model presets.
-        return
-    for model, variant in (("tabpfn", "TabPFN-Direct"), ("tabpfn-ts", "TabPFN-TS")):
+    for model, variant in (("tabpfn", "TabPFN-Direct"), ("tabpfn-ts", "TabPFN-TS"), ("wsindyc", "WSINDYc")):
+        folder = Path(__file__).parents[1] / settings["models"][model]["folder"]
+        if not (folder / "run.py").exists():
+            continue  # Main repositories checked out without Git submodules have no model presets.
         for mode, directory in (("full", "config"), ("tune", "tuning_config"), ("profile", "config")):
             expected = []
             for group in GROUPS:
@@ -76,6 +78,39 @@ def test_each_task_has_its_own_tuning_job_and_matching_source_dependency(monkeyp
     assert fit.group == "zs_h96_pair5"
     assert few_shot.group == "fs_PI_h96_pair11"
     assert few_shot.after == [fit]
+
+
+def test_full_run_waits_for_its_tuning_and_loads_the_result(monkeypatch, tmp_path):
+    monkeypatch.setattr(Submission, "_folder", lambda self, model, script: tmp_path)
+    best = tmp_path / "best.yaml"
+    manifest = tmp_path / "jobs.json"
+    records = []
+    for pair, job_id in ((1, "100"), (7, "107")):
+        group = f"zs_h1_pair{pair}" if pair == 1 else f"fs_PI_h1_pair{pair}"
+        records.append({"stage": "tune", "model": "lstm", "group": group, "id": job_id, "best": str(best)})
+    manifest.write_text(json.dumps({"jobs": records}))
+    args = build_parser().parse_args([
+        "full", "lstm:zs_h1_pair1,fs_PI_h1_pair7", "--tune-from", str(manifest), "--set", "test_stride=35",
+    ])
+    submission = Submission(args)
+    fit = next(job for job in submission.jobs if job.stage == "fit")
+    few_shot = next(job for job in submission.jobs if job.stage == "fit+predict")
+    assert fit.after == ["100"]
+    assert few_shot.after == [fit, "107"]
+    assert fit.command[:3] == ["--tuned-config", str(best), "test_stride"]
+
+    base = tmp_path / "base.yaml"
+    base.write_text(yaml.safe_dump(next(iter(submission.files.values()))))
+    best.write_text(yaml.safe_dump({
+        "dataset": {"name": "buildings", "pair_id": [1]},
+        "model": {"name": "GeneralizedLSTM", "hidden_size": 64, "test_stride": 1, "predict_windows": 8},
+    }))
+    resolved = tmp_path / "resolved.yaml"
+    resolve_config(base, best, ["test_stride"], resolved)
+    settings = yaml.safe_load(resolved.read_text())["model"]
+    assert settings["hidden_size"] == 64
+    assert settings["test_stride"] == 35
+    assert settings["predict_windows"] == yaml.safe_load(base.read_text())["model"]["predict_windows"]
 
 
 def test_status_of_a_running_search(tmp_path):

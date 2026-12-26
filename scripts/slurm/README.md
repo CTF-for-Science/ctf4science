@@ -6,7 +6,7 @@
 S="$PWD/.venv/bin/python $PWD/scripts/slurm"     # used as: $S/submit.py ...
 ```
 
-- Name models as in `resources.yaml` (`arx sindyc rc_3r2c lstm transformer tide chronos2 timesfm tabpfn tabpfn-ts`, or `all`).
+- Name models as in `resources.yaml` (`arx sindyc wsindyc rc_3r2c lstm transformer tide chronos2 timesfm tabpfn tabpfn-ts`, or `all`).
   `timesfm` selects TimesFM-3.0 and `tabpfn` selects TabPFN-Direct. Add preset groups after a colon, for example `lstm:zs_h96,fs_RW_h96`.
   For a model with task-specific fits, each preset expands to one job chain per pair. A suffix such as `lstm:zs_h96_pair5` selects one pair.
 - `--dry-run` prints the exact `sbatch` commands and submits nothing.
@@ -61,9 +61,12 @@ $S/submit.py full lstm --submit-full                                 # READS THE
 - Each zero-shot fit group has a fit job, a prediction array over building shards, and a merge job. Few-shot fits and predictions run in each building shard before merge. A job starts only if its dependency succeeded.
 - Settings come from `config/`, updated with the tuned ones. A group that is not tuned is refused, unless
   `--allow-untuned` is given (a rehearsal only prints a note).
+- To queue full jobs while tuning is still running, give `--tune-from scripts/slurm/logs/<submission>/jobs.json`.
+  Each fit waits for its tuning job and uses the best settings saved by that submission.
 - Scores go to `results/buildings/<model>/<run ID>/pair<N>/evaluation_results.yaml`.
 - The windows have the dataset's stride (1), or the model setting `test_stride`, e.g. `--set test_stride=7`.
 - TimesFM-3.0 and both TabPFN variants use stride 35. Score the other models at that stride to compare the full set.
+- The full-job presets request at most 4 hours per job. Neural fits save their training state so they can resume with the same run ID and shard count.
 - To score saved predictions on a coarser stride, for a fair comparison with such a model, submit
   `.venv/bin/python -m ctf4science.windowed_rescore RUN_DIR --stride 7` as a small CPU job (1 CPU, 8 GB). It writes
   `evaluation_results_stride7.yaml` next to the normal scores. Runs on year 2 also need `--allow-test`.
