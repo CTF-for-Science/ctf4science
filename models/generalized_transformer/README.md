@@ -57,7 +57,6 @@ $P models/generalized_transformer/run_profile.py models/generalized_transformer/
 $P models/generalized_transformer/run.py models/generalized_transformer/config/config_buildings_zs_h96.yaml --split validation --subset
 ```
 
-Run the zero-shot group first. A few-shot group needs the zero-shot network with the same horizon and source data: it is
-taken from the same run (`--run-id`), from the best zero-shot tuning trial, or from `model.zero_shot_checkpoint_dir`.
+Each benchmark pair has its own fit and checkpoint. A few-shot pair starts from the zero-shot pair with the same forecast inputs and source data. Run that pair first with the same `--run-id`, use its best tuning checkpoint, or set `model.zero_shot_checkpoint_dir` explicitly.
 
 Tests: `python -m pytest test_generalized_transformer.py` in this folder and `python -m pytest test/test_windowed_training.py` in the root.

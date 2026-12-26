@@ -1,6 +1,6 @@
 dataset:
   name: buildings
-  pair_id: [9]  # clean weather only: noise is for evaluation, not for choosing settings
+  pair_id: [9, 11]
 model:
   name: 3R2C
   n_starts: 8

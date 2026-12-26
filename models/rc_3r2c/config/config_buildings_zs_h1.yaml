@@ -1,0 +1,11 @@
+dataset:
+  name: buildings
+  pair_id: [1, 2]
+model:
+  name: 3R2C
+  n_starts: 8
+  seed: 0
+  tuning_subset: true
+  validation_stride: 25
+  predict_windows: 512
+  predict_buildings: 36

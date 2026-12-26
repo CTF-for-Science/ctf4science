@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "scripts" / "slurm"))
 
 import yaml
 from status import tune_score
-from submit import apply_tuned, load_resources, minutes
+from submit import GROUPS, Submission, apply_tuned, build_parser, load_resources, minutes, model_config_path, select
 
 
 def test_full_run_takes_model_settings_from_tuning():
@@ -38,6 +38,44 @@ def test_every_tuned_model_gets_the_same_time():
         tune = load_resources()["defaults"]["tune"] | models[name]["tune"]
         assert minutes(tune["time"]) == 240
         assert tune.get("gpus", 0) == (0 if name in ("arx", "sindyc") else 2)
+
+
+def test_both_tabpfn_variants_are_selectable_when_initialized():
+    settings = load_resources()
+    if not (Path(__file__).parents[1] / "models/ctftabpfn/run.py").exists():
+        # Main repositories checked out without Git submodules have no model presets.
+        return
+    for model, variant in (("tabpfn", "TabPFN-Direct"), ("tabpfn-ts", "TabPFN-TS")):
+        for mode, directory in (("full", "config"), ("tune", "tuning_config"), ("profile", "config")):
+            expected = []
+            for group in GROUPS:
+                full_preset = model_config_path(settings, model, "config", group)
+                pairs = yaml.safe_load(full_preset.read_text())["dataset"]["pair_id"]
+                expected.extend((model, f"{group}_pair{pair}") for pair in pairs)
+            assert select(settings, [model], mode) == expected
+            preset = model_config_path(settings, model, directory, "zs_h96")
+            assert yaml.safe_load(preset.read_text())["model"]["name"] == variant
+
+
+def test_each_task_has_its_own_tuning_job_and_matching_source_dependency(monkeypatch, tmp_path):
+    folder = Path(__file__).parents[1] / "models/generalized_lstm"
+    monkeypatch.setattr(Submission, "_folder", lambda self, model, script: folder)
+    monkeypatch.setattr("submit.tuned_path", lambda model, group: tmp_path / model / f"{group}.yaml")
+    args = build_parser().parse_args(["tune", "lstm:zs_h96,fs_PI_h96", "--dry-run"])
+    submission = Submission(args)
+    jobs = {job.group: job for job in submission.jobs}
+    assert set(jobs) == {f"zs_h96_pair{i}" for i in (3, 4, 5, 6)} | {"fs_PI_h96_pair9", "fs_PI_h96_pair11"}
+    assert jobs["fs_PI_h96_pair9"].after == [jobs["zs_h96_pair3"]]
+    assert jobs["fs_PI_h96_pair11"].after == [jobs["zs_h96_pair5"]]
+    assert [config["dataset"]["pair_id"] for config in submission.files.values()] == [[3], [4], [5], [6], [9], [11]]
+
+    args = build_parser().parse_args(["full", "lstm:zs_h96_pair5,fs_PI_h96_pair11", "--rehearse", "--dry-run"])
+    submission = Submission(args)
+    fit = next(job for job in submission.jobs if job.stage == "fit")
+    few_shot = next(job for job in submission.jobs if job.stage == "fit+predict")
+    assert fit.group == "zs_h96_pair5"
+    assert few_shot.group == "fs_PI_h96_pair11"
+    assert few_shot.after == [fit]
 
 
 def test_status_of_a_running_search(tmp_path):

@@ -10,10 +10,9 @@ factor leaves the temperatures unchanged, so only ratios can be identified. The 
 rates in ``PARAMS``; `physical_parameters` reports R and C in units of the full heating
 power Qh = 1 (R is then the temperature rise in K per full heating power).
 
-Fit: bounded nonlinear least squares per building, from several starts, on the errors of
-forecasts of the group's own horizon, made exactly as at test time. Two thermal masses cannot
-match both the first step and a whole day, so the two horizons get different parameters. Read
-the horizon-96 ones as the building's physics; one-step errors say little about slow dynamics.
+Fit bounded nonlinear least squares to the errors of forecasts of the task's
+horizon. Fit one model to pooled source forecasts in zero-shot and one model
+per target in few-shot. Both use evenly spaced origins and the same solver.
 
 Wall temperature: a Kalman filter over the window's own lookback. Ti is taken as measured, so
 the filter has one state; its noise ratio is fitted with the other parameters.
@@ -42,6 +41,9 @@ TARGET = 3
 DT = 0.25  # h
 LOOKBACK = 96
 P0 = 1e4  # initial wall variance over the variance of the one-step air error
+SOURCE_SERIES = 12
+COARSE_WINDOWS = 96
+FINE_WINDOWS = 384
 
 # name, unit, lower bound, upper bound, low and high end of the random starts. All fitted in log space.
 PARAMS = [
@@ -172,21 +174,38 @@ def _forecast(lookback, covariates, theta, horizon):
     return out
 
 
-def fit_building(ti, x, horizon, n_starts, seed, coarse_stride, fine_stride):
-    """Fit one building. Returns (theta, RMSE of the training forecasts, RMSE from every start)."""
+@njit(cache=True, nogil=True)
+def _pooled_residuals(log_theta, ti, x, starts, horizon):
+    """Pool forecast errors, resetting the wall filter for each window of each series."""
+    block = len(starts) * horizon
+    residuals = np.empty(ti.shape[0] * block)
+    for i in range(ti.shape[0]):
+        residuals[i * block : (i + 1) * block] = _fit_residuals(log_theta, ti[i], x[i], starts, horizon)
+    return residuals
+
+
+def _evenly_spaced(size, limit):
+    return np.linspace(0, size - 1, min(size, limit), dtype=np.int64)
+
+
+def fit_system(ti, x, horizon, n_starts, seed, coarse_windows, fine_windows):
+    """Fit one parameter set to intact series of indoor temperature (series, time) and covariates."""
     ti = np.ascontiguousarray(ti - 293.15)
     x = np.ascontiguousarray(x).copy()
-    x[:, 2] -= 293.15
-    last = len(ti) - LOOKBACK - horizon
-    coarse, fine = np.arange(0, last + 1, coarse_stride), np.arange(0, last + 1, fine_stride)
+    x[..., 2] -= 293.15
+    origins = ti.shape[1] - LOOKBACK - horizon + 1
+    if origins < 1:
+        raise ValueError("3R2C needs a complete training lookback and forecast horizon")
+    coarse = _evenly_spaced(origins, coarse_windows)
+    fine = _evenly_spaced(origins, fine_windows)
     low, high = np.log([p[4] for p in PARAMS]), np.log([p[5] for p in PARAMS])
     # the same starts for every building: the first is the centre of the range
     points = np.random.default_rng(seed).uniform(low, high, size=(n_starts, len(PARAMS)))
     points[0] = 0.5 * (low + high)
     options = dict(bounds=(LOWER, UPPER), method="trf", x_scale=1.0)
-    runs = [least_squares(_fit_residuals, p, args=(ti, x, coarse, horizon), max_nfev=60, **options) for p in points]
+    runs = [least_squares(_pooled_residuals, p, args=(ti, x, coarse, horizon), max_nfev=60, **options) for p in points]
     best = min(runs, key=lambda r: r.cost)
-    final = least_squares(_fit_residuals, best.x, args=(ti, x, fine, horizon), max_nfev=60, **options)
+    final = least_squares(_pooled_residuals, best.x, args=(ti, x, fine, horizon), max_nfev=60, **options)
     return np.exp(final.x), np.sqrt(np.mean(final.fun**2)), np.array([np.sqrt(np.mean(r.fun**2)) for r in runs])
 
 
@@ -215,33 +234,48 @@ def physical_parameters(theta):
 
 class RC3R2C:
     setting_independent = False
+    fit_each_pair = True
 
     def __init__(self, config, group):
-        if not group.few_shot:
-            raise ValueError("3R2C needs data of the target building: few-shot groups only")
         model = config["model"]
         self.settings = dict(
             horizon=int(group.horizon),
             n_starts=int(model.get("n_starts", 8)),
             seed=int(model.get("seed", 0)),
-            coarse_stride=int(model.get("coarse_stride", 23 if group.horizon == 1 else 97)),
-            fine_stride=int(model.get("fine_stride", 5 if group.horizon == 1 else 25)),
+            coarse_windows=int(model.get("coarse_windows", COARSE_WINDOWS)),
+            fine_windows=int(model.get("fine_windows", FINE_WINDOWS)),
         )
+        self.source_series = int(model.get("source_series", SOURCE_SERIES))
+        if min(self.source_series, *(self.settings[k] for k in ("n_starts", "coarse_windows", "fine_windows"))) < 1:
+            raise ValueError("3R2C needs positive counts for source series, starts and training windows")
+        self.few_shot = group.few_shot
         self.horizon = int(group.horizon)
         self.directory = Path(group.checkpoint_dir)
 
     def fit(self, train_data):
-        data = np.array(train_data[-1], dtype=np.float64)  # (time, building, channel); sources are ignored
-        key = hashlib.sha256(data.tobytes() + repr((self.settings, PARAMS, P0)).encode()).hexdigest()
+        data = np.asarray(train_data[1] if self.few_shot and len(train_data) == 2 else train_data[0])
+        if data.shape[1] == 0:
+            raise ValueError("3R2C needs at least one building series")
+        if not self.few_shot:
+            data = data[:, _evenly_spaced(data.shape[1], self.source_series)]
+        data = np.asarray(data, dtype=np.float64)
+        checksum = hashlib.sha256(np.ascontiguousarray(data).view(np.uint8))
+        checksum.update(repr((data.shape, self.few_shot, self.settings, PARAMS, P0)).encode())
+        key = checksum.hexdigest()
         path = self.directory / "parameters_3r2c.npz"
         if path.exists():
-            saved = np.load(path)
-            if str(saved["key"]) == key:
-                self.theta, self.rmse, self.start_rmse = saved["theta"], saved["rmse"], saved["start_rmse"]
-                return
-        jobs = [(data[:, i, TARGET], data[:, i, INPUTS]) for i in range(data.shape[1])]
-        with ThreadPoolExecutor(int(os.environ.get("SLURM_CPUS_PER_TASK", "1"))) as pool:
-            fits = list(pool.map(lambda job: fit_building(*job, **self.settings), jobs))
+            with np.load(path) as saved:
+                if str(saved["key"]) == key:
+                    self.theta, self.rmse, self.start_rmse = saved["theta"], saved["rmse"], saved["start_rmse"]
+                    return
+        series = data.transpose(1, 0, 2)
+        ti, x = series[..., TARGET], series[..., INPUTS]
+        if self.few_shot:
+            jobs = [(ti[i : i + 1], x[i : i + 1]) for i in range(len(series))]
+            with ThreadPoolExecutor(int(os.environ.get("SLURM_CPUS_PER_TASK", "1"))) as pool:
+                fits = list(pool.map(lambda job: fit_system(*job, **self.settings), jobs))
+        else:
+            fits = [fit_system(ti, x, **self.settings)]
         self.theta, self.rmse, self.start_rmse = (np.array(v) for v in zip(*fits))
         self.directory.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f"{path.stem}.{os.getpid()}.npz")
@@ -250,7 +284,7 @@ class RC3R2C:
         self._write_table(self.directory / "parameters_3r2c.csv")
 
     def _write_table(self, path):
-        """One row per building: physical parameters, fitted rates and which bounds were hit."""
+        """One row per fit: physical parameters, fitted rates and which bounds were hit."""
         columns = physical_parameters(self.theta)
         columns.update({f"{p[0]} [{p[1]}]": self.theta[:, k] for k, p in enumerate(PARAMS)})
         columns["fit RMSE [K]"] = self.rmse
@@ -261,9 +295,10 @@ class RC3R2C:
             writer.writerow(["building", *columns, "at bound"])
             for i in range(len(self.theta)):
                 hit = " ".join(p[0] for p, h in zip(PARAMS, at_bound[i]) if h)
-                writer.writerow([i, *(f"{v[i]:.6g}" for v in columns.values()), hit])
+                writer.writerow([i if self.few_shot else "pooled_sources", *(f"{v[i]:.6g}" for v in columns.values()), hit])
 
     def predict(self, lookback, covariates, buildings):
-        theta = self.theta[np.asarray(buildings)]
+        index = np.asarray(buildings) if self.few_shot else np.zeros(len(buildings), dtype=np.intp)
+        theta = self.theta[index]
         known = lookback[:, :0, :, :4] if self.horizon == 1 else covariates
         return _forecast(lookback, known, theta, self.horizon)

@@ -83,6 +83,14 @@ def resources_for(settings: dict[str, Any], model: str, mode: str, args: argpars
     return result
 
 
+def model_config_path(settings: dict[str, Any], model: str, kind: str, group: str) -> Path:
+    """Find a config, including presets for variants kept in a shared model folder."""
+    options = settings["models"][model]
+    folder = REPO / options["folder"] / kind / options.get("config_subdir", "")
+    base = group.partition("_pair")[0]
+    return folder / f"config_buildings_{base}.yaml"
+
+
 def select(settings: dict[str, Any], targets: list[str], mode: str) -> list[tuple[str, str]]:
     """Expand the MODEL[:GROUP,...] arguments, zero-shot groups first."""
     folder_name = "tuning_config" if mode == "tune" else "config"
@@ -92,16 +100,24 @@ def select(settings: dict[str, Any], targets: list[str], mode: str) -> list[tupl
         if model != "all" and model not in settings["models"]:
             raise UserError(f"unknown model {model!r}; resources.yaml has {', '.join(settings['models'])}")
         for name in settings["models"] if model == "all" else [model]:
-            folder = REPO / settings["models"][name]["folder"] / folder_name
-            available = [g for g in GROUPS if (folder / f"config_buildings_{g}.yaml").exists()]
+            available = [g for g in GROUPS if model_config_path(settings, name, folder_name, g).exists()]
             if not available:
-                raise UserError(f"{name}: no config_buildings_<group>.yaml in {folder}")
+                path = model_config_path(settings, name, folder_name, "<group>")
+                raise UserError(f"{name}: no {path}")
+            groups_by_preset = {group: [group] for group in available}
+            if settings["models"][name].get("fit_each_pair"):
+                for group in available:
+                    path = model_config_path(settings, name, "config", group)
+                    pairs = yaml.safe_load(path.read_text())["dataset"]["pair_id"]
+                    groups_by_preset[group] = [f"{group}_pair{pair}" for pair in pairs]
+            individual = {group for expanded in groups_by_preset.values() for group in expanded}
             wanted = groups.split(",") if groups else available
             for group in wanted:
-                if group not in available:
-                    raise UserError(f"{name}: no {folder}/config_buildings_{group}.yaml (has: {', '.join(available)})")
-                if (name, group) not in chosen:
-                    chosen.append((name, group))
+                if group not in groups_by_preset and group not in individual:
+                    raise UserError(f"{name}: unknown group {group!r} (presets: {', '.join(available)})")
+                for fit in groups_by_preset.get(group, [group]):
+                    if (name, fit) not in chosen:
+                        chosen.append((name, fit))
     return sorted(chosen, key=lambda item: not item[1].startswith("zs_"))
 
 
@@ -121,7 +137,10 @@ def tuned_path(model_name: str, group: str) -> Path:
 
 
 def zero_shot_twin(group: str) -> str:
-    return "zs_" + group.rsplit("_", 1)[1]
+    preset, _, pair_id = group.partition("_pair")
+    zero_shot = "zs_" + preset.rsplit("_", 1)[1]
+    # Buildings pairs 7–12 use the same forecasting inputs as pairs 1–6.
+    return f"{zero_shot}_pair{int(pair_id) - 6}" if pair_id else zero_shot
 
 
 class Submission:
@@ -158,8 +177,11 @@ class Submission:
         return folder
 
     def _config(self, model: str, group: str, kind: str) -> dict[str, Any]:
-        path = REPO / self.settings["models"][model]["folder"] / kind / f"config_buildings_{group}.yaml"
+        path = model_config_path(self.settings, model, kind, group)
         config = yaml.safe_load(path.read_text())
+        _, _, pair_id = group.partition("_pair")
+        if pair_id:
+            config["dataset"]["pair_id"] = [int(pair_id)]
         for item in self.args.set or []:
             key, sep, value = item.partition("=")
             if not sep:
@@ -277,7 +299,8 @@ class Submission:
             config["model"] = apply_tuned(config["model"], tuned_settings, command_line_keys)
             self.notes.append(f"{model}:{group}: tuned settings from {tuned}")
         elif self.args.rehearse or self.args.allow_untuned:
-            self.notes.append(f"{model}:{group}: NOT TUNED, uses the values in config/config_buildings_{group}.yaml")
+            path = model_config_path(self.settings, model, "config", group)
+            self.notes.append(f"{model}:{group}: uses preset settings from {path.relative_to(REPO)}")
         else:
             raise UserError(f"{model}:{group} is not tuned ({tuned} is missing); --allow-untuned uses config/ as is")
         shards = int(resources["shards"])

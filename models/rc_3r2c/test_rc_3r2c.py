@@ -47,8 +47,8 @@ def simulate(noise=0.0, seed=0):
     return data, wall
 
 
-def model(tmp_path, horizon=96, **settings):
-    group = SimpleNamespace(name="fs_RW_h96", horizon=horizon, few_shot=True, checkpoint_dir=tmp_path)
+def model(tmp_path, horizon=96, *, few_shot=True, **settings):
+    group = SimpleNamespace(horizon=horizon, few_shot=few_shot, checkpoint_dir=tmp_path)
     return RC3R2C({"model": {"seed": 0, "n_starts": 6, **settings}}, group)
 
 
@@ -116,7 +116,7 @@ def test_physical_parameters_are_consistent():
 
 def test_saved_fit_is_reused_only_for_the_same_data(tmp_path):
     data, _ = simulate()
-    settings = dict(n_starts=1, coarse_stride=500, fine_stride=500)
+    settings = dict(n_starts=1, coarse_windows=8, fine_windows=8)
     first = model(tmp_path, **settings)
     first.fit([data])
     saved = (tmp_path / "parameters_3r2c.npz").stat().st_mtime_ns
@@ -124,6 +124,42 @@ def test_saved_fit_is_reused_only_for_the_same_data(tmp_path):
     assert (tmp_path / "parameters_3r2c.npz").stat().st_mtime_ns == saved
     model(tmp_path, **settings).fit([data[:3500]])
     assert (tmp_path / "parameters_3r2c.npz").stat().st_mtime_ns != saved
+
+
+@pytest.mark.parametrize("horizon", [1, 96])
+def test_zero_shot_fits_one_source_pool_and_projects_all_targets(tmp_path, monkeypatch, horizon):
+    data, _ = simulate()
+    fit_inputs = []
+
+    def fit_stub(ti, x, **settings):
+        fit_inputs.append((ti.copy(), x.copy(), settings))
+        return TRUE[0], 0.0, np.array([0.0])
+
+    monkeypatch.setattr(rc_3r2c, "fit_system", fit_stub)
+    m = model(tmp_path, horizon, few_shot=False)
+    m.fit([data])
+    assert len(fit_inputs) == 1
+    ti, x, settings = fit_inputs[0]
+    np.testing.assert_array_equal(ti, data[:, :, 3].T)
+    np.testing.assert_array_equal(x, data[..., [0, 1, 2, 4]].transpose(1, 0, 2))
+    assert settings["coarse_windows"] == rc_3r2c.COARSE_WINDOWS
+    assert settings["fine_windows"] == rc_3r2c.FINE_WINDOWS
+    look, cov, _ = windows(data, [500, 1777], horizon)
+    future = cov if horizon == 96 else None
+    inputs = cov if future is not None else cov[:, :0]
+    expected = rc_3r2c._forecast(look, inputs, np.repeat(TRUE[:1], 2, axis=0), horizon)
+    np.testing.assert_array_equal(m.predict(look, future, [27, 300]), expected)
+
+
+def test_pooled_residuals_reset_wall_at_each_series():
+    data, _ = simulate()
+    ti = np.ascontiguousarray(data[..., 3].T - 293.15)
+    x = np.ascontiguousarray(data[..., [0, 1, 2, 4]].transpose(1, 0, 2))
+    x[..., 2] -= 293.15
+    starts = np.array([120, 500])
+    log_theta = np.log(TRUE[0])
+    individual = [rc_3r2c._fit_residuals(log_theta, t, inputs, starts, 96) for t, inputs in zip(ti, x)]
+    np.testing.assert_array_equal(rc_3r2c._pooled_residuals(log_theta, ti, x, starts, 96), np.concatenate(individual))
 
 
 @pytest.mark.parametrize("corner", ["low", "high"])

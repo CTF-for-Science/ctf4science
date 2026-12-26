@@ -1,8 +1,8 @@
-"""Score TimesFM-2.5 on the tuning split: python run_opt.py <config>.yaml. Called by optimize_parameters.py."""
+"""Score TimesFM-3 on the tuning split: python run_opt.py <config>.yaml."""
 
 import sys
 
-from timesfm25 import TimesFMModel
+from timesfm3_buildings import TimesFMModel
 
 from ctf4science.windowed_runner import run_validation
 

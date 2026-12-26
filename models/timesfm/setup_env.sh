@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the TimesFM-2.5 environment for the buildings dataset in ./.venv and fetch the pinned weights if missing.
+# Build the TimesFM-3 environment in ./.venv and fetch the pinned weights.
 # Run it inside a Slurm job, from this folder:  sbatch setup_env.sh
 #SBATCH --job-name=ctfb-timesfm-env
 #SBATCH --account=amath
@@ -16,8 +16,10 @@ uv venv --clear --python 3.12 .venv
 uv pip install --python .venv/bin/python -r requirements.txt -e "../..[ray]"
 export HF_HOME="${HF_HOME:-/mmfs1/gscratch/amath/$USER/.cache/huggingface}" HF_HUB_DISABLE_TELEMETRY=1
 .venv/bin/python - <<'PY'
-import torch, timesfm
+import torch
 from huggingface_hub import snapshot_download
+from timesfm3_buildings import REPO, REVISION
+
 print("torch", torch.__version__)
-print(snapshot_download("google/timesfm-2.5-200m-pytorch", revision="1d952420fba87f3c6dee4f240de0f1a0fbc790e3"))
+print(snapshot_download(REPO, revision=REVISION))
 PY

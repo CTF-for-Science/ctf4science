@@ -2,15 +2,11 @@ dataset:
   name: buildings
   pair_id: [1]  # pair 2 has the same validation data
 model:
-  name: TimesFM-2.5
-  point_forecast: median  # minimises the expected absolute error
-  precision: fp16  # attention layers only; embeddings, scaling and output head stay in float32
-  batch_size: 1024
-  flip_invariance: true  # model card setting: average of f(x) and -f(-x)
-  ridge: 10.0  # not used at horizon 1: temperature only
-  seed: 0  # nothing is random
+  name: TimesFM-3.0
+  batch_size: 16
   tuning_subset: true
   validation_stride: 25
-  predict_windows: 512
-  predict_buildings: 144
+  test_stride: 35
+  predict_windows: 128
+  predict_buildings: 16
 hyperparameters: {}  # pretrained: one trial

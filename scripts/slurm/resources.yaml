@@ -27,28 +27,32 @@ defaults:
 models:
   arx:
     folder: models/ar_model
+    fit_each_pair: true
     partition: cpu-g2
     cpus: 4
     mem: 12G  # at most 6.4 GB used
     tune: {cpus_per_trial: 1}  # 1 to 2 minutes per trial, mostly compilation
-    full: {time: "1:00:00", shards: 4}  # minutes, measured
+    full: {time: "1:00:00", shards: 4}
   sindyc:
     folder: models/sindy
+    fit_each_pair: true
     partition: cpu-g2
     cpus: 4
     mem: 12G  # at most 6.4 GB used
     tune: {cpus_per_trial: 1}
-    full: {time: "1:00:00", shards: 4}  # minutes, measured
+    full: {time: "1:00:00", shards: 4}
   rc_3r2c:
     folder: models/rc_3r2c
+    fit_each_pair: true
     partition: cpu-g2
     cpus: 4
     mem: 12G  # at most 6.4 GB used
     tune: {time: "1:00:00", cpus_per_trial: 4}
-    full: {time: "1:00:00", shards: 4}  # minutes, measured
+    full: {time: "1:00:00", shards: 4}
   lstm:
     folder: models/generalized_lstm
-    needs_zero_shot: true  # few-shot groups fine-tune the zero-shot model of the same horizon
+    fit_each_pair: true
+    needs_zero_shot: true
     partition: gpu-rtx6k
     gpus: 1
     cpus: 4
@@ -59,6 +63,7 @@ models:
     full: {time: "12:00:00", shards: 1}  # splitting the fine-tuning would change the scores slightly
   transformer:
     folder: models/generalized_transformer
+    fit_each_pair: true
     needs_zero_shot: true
     partition: gpu-rtx6k
     gpus: 1
@@ -70,6 +75,7 @@ models:
     full: {time: "12:00:00", shards: 1}  # splitting the fine-tuning would change the scores slightly
   tide:
     folder: models/tide
+    fit_each_pair: true
     needs_zero_shot: true
     partition: gpu-rtx6k
     gpus: 1
@@ -95,9 +101,10 @@ models:
     mem: 20G  # at most 7 GB used
     max_parallel: 4
     tune: {time: "1:00:00", cpus_per_trial: 4}
-    full: {time: "2:00:00", shards: 2}  # 0.9 GPU-hours for zs_h96 at stride 1
-  tabpfn:
+    full: {time: "4:00:00", shards: 16}
+  tabpfn: &tabpfn_resources
     folder: models/ctftabpfn
+    fit_each_pair: true
     partition: gpu-rtx6k
     gpus: 1
     cpus: 4
@@ -105,3 +112,6 @@ models:
     max_parallel: 4
     tune: {cpus_per_trial: 4}
     full: {time: "4:00:00", shards: 16}
+  tabpfn-ts:
+    <<: *tabpfn_resources
+    config_subdir: ts

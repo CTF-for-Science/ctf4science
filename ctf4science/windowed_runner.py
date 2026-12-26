@@ -344,6 +344,10 @@ def _load_group_data(task: _Task, pair_ids: list[int], need_eval: bool = True, n
             # "validation" forecasts the end of the targets' Oct-Dec data for every pair. A zero-shot pair trains on
             # sources only, so its series is loaded through the few-shot pair with the same test inputs.
             loaded_pair = pair
+            if task.fit_each_pair and task.split == "tuning" and mode == "noisy":
+                # Tune each pair independently on clean weather. Forecast errors are introduced at evaluation.
+                loaded_pair = {**pair, "covariates": "exact"}
+                loaded_pair.pop("noisy_weather", None)
             if task.split == "validation" and excitation is None:
                 loaded_pair = next(
                     p
@@ -413,7 +417,7 @@ def _data_files(task: _Task, group_name: str) -> dict[str, list[int]]:
         names |= {f"train/{f}" for f in p["train"]}
         if task.split == "test":
             names |= {f"test/{p[k]}" for k in ("test", "noisy_weather") if k in p}
-        elif "noisy_weather" in p:
+        elif "noisy_weather" in p and (task.split != "tuning" or not task.fit_each_pair):
             names |= {f"train/{_noisy_weather_name(f)}" for f in p["train"][-1:]}
     if task.split == "validation":
         # Zero-shot groups are evaluated on the targets' Oct-Dec files
@@ -465,14 +469,16 @@ def _check_fingerprint(task: _Task, group_dir: Path, group_name: str) -> None:
         _write_atomic(path, json.dumps(current, indent=1).encode())
 
 
-def _zero_shot_dir(task: _Task, group_name: str) -> Path | None:
+def _zero_shot_dir(task: _Task, group_name: str, pair_ids: list[int]) -> Path | None:
     r"""Find the checkpoint directory of the zero-shot group that matches a few-shot group.
 
     In order: ``model.zero_shot_checkpoint_dir``; the same run; for tuning
     and profiling, the best tuning trial of the zero-shot group (see
     `tuned_config_path`).
     """
-    if task.fit_each_pair or group_name.startswith("zs_"):
+    if group_name.startswith("zs_"):
+        return None
+    if task.fit_each_pair and not getattr(task.model_class, "needs_zero_shot_checkpoint", False):
         return None
     explicit = task.model_config.get("zero_shot_checkpoint_dir")
     if explicit is not None:
@@ -482,7 +488,12 @@ def _zero_shot_dir(task: _Task, group_name: str) -> Path | None:
         if not path.is_dir():
             raise FileNotFoundError(f"model.zero_shot_checkpoint_dir does not exist: {path}")
         return path
-    zero_shot = "zs_" + group_name.rsplit("_", 1)[1]
+    if task.fit_each_pair:
+        twin = _zero_shot_twin(task.dataset_config, task.dataset_name, pair_ids[0])
+        pair = _get_windowed_pair(task.dataset_config, task.dataset_name, twin)
+        zero_shot = _group_name(pair, fit_each_pair=True)
+    else:
+        zero_shot = "zs_" + group_name.rsplit("_", 1)[1]
     path = task.root / zero_shot / "checkpoint"
     if (path.parent / "fit.json").exists():
         return path
@@ -651,7 +662,7 @@ def _run_group(task: _Task, name: str, pair_ids: list[int], stage: str = "all") 
         few_shot=few_shot,
         excitation=_excitation(first),
         checkpoint_dir=checkpoint_dir,
-        zero_shot_dir=_zero_shot_dir(task, name),
+        zero_shot_dir=_zero_shot_dir(task, name, pair_ids),
     )
 
     grids = {eval_set.key: _chunk_grid(task, eval_set, params) for eval_set in eval_sets}
@@ -1052,7 +1063,9 @@ def _profile_group(task: _Task, name: str, pair_ids: list[int], n_sources: int, 
     start = time.perf_counter()
     train_data, eval_sets = _load_group_data(task, pair_ids)
     load_seconds = time.perf_counter() - start
-    if n_sources:
+    # A few-shot fit that loads a source checkpoint still needs its complete source signature.
+    loads_source = name.startswith("fs_") and getattr(task.model_class, "needs_zero_shot_checkpoint", False)
+    if n_sources and not loads_source:
         train_data[0] = train_data[0][:, :n_sources]
     checkpoint_dir = task.root / name / "checkpoint"
     checkpoint_dir.mkdir(parents=True)
@@ -1063,7 +1076,7 @@ def _profile_group(task: _Task, name: str, pair_ids: list[int], n_sources: int, 
         few_shot=name.startswith("fs_"),
         excitation=_excitation(first),
         checkpoint_dir=checkpoint_dir,
-        zero_shot_dir=_zero_shot_dir(task, name),
+        zero_shot_dir=_zero_shot_dir(task, name, pair_ids),
     )
     model = task.model_class(copy.deepcopy(task.config), group)
     start = time.perf_counter()

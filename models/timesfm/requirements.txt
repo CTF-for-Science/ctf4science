@@ -1,7 +1,3 @@
 # Python 3.12
-timesfm[torch]==3.0.2  # still ships the TimesFM-2.5 model class
-# The next three are only used by test_timesfm.py, to run the package's own covariate regression
-# (jax on CPU; the timesfm[xreg] extra would pull in jax[cuda]).
-jax
-scikit-learn
+timesfm[torch]==3.0.2
 pytest

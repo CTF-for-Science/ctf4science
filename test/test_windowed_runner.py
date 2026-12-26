@@ -548,6 +548,42 @@ class WindowedRunnerTest(unittest.TestCase):
         self.assertEqual(found["fs_PI_h96"], expected)
         self.assertEqual((expected / "state.txt").read_text(), "zs_h96")
 
+    def test_pair_fits_use_matching_checkpoint_and_clean_tuning_weather(self):
+        found = {}
+        source_columns = []
+
+        class Chained(WeatherModel):
+            fit_each_pair = True
+            needs_zero_shot_checkpoint = True
+
+            def fit(self, train_data):
+                found[self.group.name] = self.group.zero_shot_dir
+                if self.group.few_shot:
+                    source_columns.append(train_data[0].shape[1])
+                super().fit(train_data)
+
+        config = self.config("paired_chain", [3, 5, 9, 11], test_stride=499)
+        root = self.quiet(wr.run_test, config, Chained, ["--split", "validation", "--subset"])
+        self.assertEqual(found["fs_PI_h96_pair9"], root / "zs_h96_pair3" / "checkpoint")
+        self.assertEqual(found["fs_PI_h96_pair11"], root / "zs_h96_pair5" / "checkpoint")
+        self.assertNotEqual(self.scores(root, 9), self.scores(root, 11))
+
+        self.quiet(wr.run_validation, self.config("paired_chain", [3, 5], batch_id="best"), Chained)
+        (Path(__file__).parent / "results_best.yaml").unlink()
+        for pair in (3, 5):
+            tuned = wr.tuned_config_path("bld", "paired_chain", f"zs_h96_pair{pair}")
+            tuned.parent.mkdir(parents=True, exist_ok=True)
+            tuned.write_text(yaml.safe_dump({"tuning": {"batch_id": "best"}}))
+        tuned_scores = self.quiet(wr.run_validation, self.config("paired_chain", [9, 11]), Chained)
+        (Path(__file__).parent / "results_manual.yaml").unlink()
+        self.assertEqual(tuned_scores["pairs"][0]["metrics"], tuned_scores["pairs"][1]["metrics"])
+        for pair, twin in ((9, 3), (11, 5)):
+            expected = root.parent / "validation" / "best" / f"zs_h96_pair{twin}" / "checkpoint"
+            self.assertEqual(found[f"fs_PI_h96_pair{pair}"], expected)
+        profile = self.config("paired_chain", [11])
+        self.quiet(wr.run_profile, profile, Chained, ["--sources", "2", "--windows", "1"])
+        self.assertEqual(source_columns[-1], 6)
+
     def test_tuned_on_one_pair(self):
         """Settings and checkpoints tuned on one pair of a group serve a full run on all pairs of the group."""
         found = []

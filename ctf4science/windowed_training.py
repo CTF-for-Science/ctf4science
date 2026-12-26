@@ -409,6 +409,8 @@ class WindowedNeuralModel:
     """
 
     setting_independent = False
+    fit_each_pair = True
+    needs_zero_shot_checkpoint = True
     architecture_keys: tuple[str, ...] = ()
 
     def __init__(self, config: dict, group):

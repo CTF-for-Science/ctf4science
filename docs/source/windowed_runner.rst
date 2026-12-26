@@ -19,12 +19,13 @@ Optional class attributes:
 * ``needs_starts = True``: ``predict`` also gets the keyword ``starts``, an integer array ``(w,)`` with the step of each window's first forecast row, where a step is the CSV ``time`` divided by 900 s.
 * ``shares_context = True``: pairs of a group with identical lookback windows (exact and noisy weather) are forecast by one call of ``predict``. ``covariates`` is then a list with one array per pair and ``predict`` returns a list of forecasts in the same order. With only one forecast due, for example when a run resumes, single arrays are used as usual, so the model must handle both.
 * ``setting_independent = True``: the model does not use the training data, so few-shot pairs take the scores of the matching zero-shot pairs.
-* ``fit_each_pair = True``: each pair gets a separate fit using its allowed training data, even when it could share a group. The group name ends in ``_pair<id>`` and each fit starts independently with ``zero_shot_dir=None``.
+* ``fit_each_pair = True``: each pair gets a separate fit with the group name ending in ``_pair<id>``. Tuning uses clean weather for each pair. Full evaluation uses the weather specified by the pair.
+* ``needs_zero_shot_checkpoint = True``: a pair-specific few-shot fit starts from its matching zero-shot pair's checkpoint.
 
 Fit groups
 ----------
 
-Pairs with the same training files and horizon share one fitted model, described by a ``FitGroup`` with ``name``, ``pair_ids``, ``horizon``, ``few_shot``, ``excitation``, ``checkpoint_dir`` and ``zero_shot_dir``.
+A ``FitGroup`` has ``name``, ``pair_ids``, ``horizon``, ``few_shot``, ``excitation``, ``checkpoint_dir`` and ``zero_shot_dir``. A model with task-specific fits receives one pair per fit group. The preset groups below bundle pairs for scheduling.
 
 .. list-table::
    :header-rows: 1
